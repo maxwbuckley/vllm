@@ -1,0 +1,141 @@
+# vLLM on Jetson AGX Thor (`sm_110` / `sm_110a`) — Engineering & Optimization Log
+
+> Living engineering log for optimizing `Qwen4-35B-A3B-NVFP4` (and general LLM serving) on **NVIDIA Jetson AGX Thor (`sm_110`)** in `maxwbuckley/vllm`.
+
+---
+
+## 1. Hardware & Software Baseline
+
+| Property | Value |
+|---|---|
+| Host | `max-thor` (NVIDIA Jetson AGX Thor, ARM64, 14 CPU cores) |
+| GPU | NVIDIA Thor, Compute Capability `(11, 0)` (`sm_110` / `sm_110a`), **20 SMs**, Blackwell `tcgen05` / TMEM family |
+| Memory | 122.8 GiB unified LPDDR5X (`~215 GB/s` sustained GPU DRAM BW in full graphs; CPU streaming contends with GPU DRAM) |
+| Driver / CUDA | Driver `595.78`, CUDA `13.2` toolkit (`/usr/local/cuda`), PyTorch `2.14.0+cu130` |
+| vLLM Baseline | `vllm==0.36.0` (`/home/max/engines/vllm-036-venv`), `flashinfer-python==0.7.6.post1`, `nvidia-cutlass-dsl==4.8.0`, `triton==3.8.0`, `transformers==5.27.1` |
+| Fork / Branch | `maxwbuckley/vllm` at `/home/max/Development/vllm` (branch `thor/qwen4-sm110-opts`) |
+| Model | `nvidia/Qwen4-35B-A3B-NVFP4` (`/home/max/models/Qwen4-35B-A3B-NVFP4`, 46.9 GB on disk) |
+
+### Mandatory Thor Environment Variables
+```bash
+export CUDA_HOME=/usr/local/cuda
+export PATH=/usr/local/cuda/bin:$PATH
+export TORCH_CUDA_ARCH_LIST=11.0a        # plain "11.0" silently drops FP4 tensor-core paths
+export TRITON_PTXAS_PATH=/usr/local/cuda/bin/ptxas
+```
+
+### Exact Per-Token DRAM Traffic Breakdown (`nvidia/Qwen4-35B-A3B-NVFP4`)
+- **40 layers:** 30× `linear_attention` (Gated DeltaNet) + 10× `full_attention` (Qwen Sparse Attention, `head_dim=256`, `H_q=16`, `H_kv=2`, `indexer_budget=2048`, `indexer_compress_ratio=4`)
+- **MoE:** 256 routed experts (8 active/token, `moe_intermediate_size=512`, `shared_expert_intermediate_size=512`), `hidden_size=2048`, `hc_count=4`, `hc_lowrank=256`, `mtp_num_hidden_layers=1`
+- **Why single-user baseline decode is `42.7 tok/s` (`23.4 ms/step`):**
+
+| Component (Read Every Decode Step) | Checkpoint Dtype | Bytes / Token | Share of DRAM Traffic |
+|---|---|---:|---:|
+| 30× GDN `linear_attn.{in_proj_qkvz, out_proj}` | BF16 | **2,013 MB** | 39.9% |
+| `lm_head` (`248,320 × 2,048`) | BF16 | **1,017 MB** | 20.2% |
+| 80× HyperConnection (`input_mix_weight_{down,up}`) | BF16 | **671 MB** | 13.3% |
+| 10× QSA `self_attn.{qkv_proj, o_proj}` | BF16 | **572 MB** | 11.3% |
+| 40× Routed MoE (8 active experts / layer) | **NVFP4** | **566 MB** | 11.2% |
+| 40× `shared_expert.{gate_up_proj, down_proj}` | BF16 | **252 MB** | 5.0% |
+| Tiny sensitive gates (`mlp.gate`, `in_proj_ba`, etc.) | BF16 | **50 MB** | 1.0% |
+| **Total weight traffic per decode step** | Mixed | **5,041 MB (5.04 GB)** | **100%** |
+
+At Thor's ~215 GB/s sustained DRAM bandwidth, `5.04 GB / 215 GB/s = 23.4 ms = 42.7 tok/s` — matching our measured baseline to within 1%. **89% of single-user decode memory traffic is unquantized BF16 weights**, while the NVFP4 routed MoE experts are only 11.2%!
+
+---
+
+## 2. Baseline Single-User Realistic Workload & Kernel Profile
+
+All benchmarks run exclusively via `gpuq --exclusive`, server pinned to cores `0-9`, client (`qwen4_thor_bench.py`) pinned to cores `10-13`, prefix caching enabled, `CTX=36864`, `max_num_seqs=4`, `gpu_memory_utilization=0.70`, `temperature=0`, `concurrency=1`.
+
+### Baseline (`vllm 0.36.0` stock, BF16 KV, `gpuq` job `175`)
+- GPU weights: `22.34 GiB` (`23.4 GiB` RSS; 20.5B FP8 Engram table auto-offloaded to host pinned memory), KV cache: `40.7 GiB` (`1,465,147` BF16 tokens).
+- MoE backend: `MarlinExperts [w=nvfp4, a=none]` (W4A16; `CutlassExpertsFp4` and `FlashInferCutlass` explicitly exclude SM110).
+- Power & thermals: `17.4–18.6 W` GPU during decode, `32.3 W` on 32k cold prefill, max `55.0 °C` (no throttling).
+- Exact baseline quality (`eval_qwen4_quality.py`, 967-token technical/code/math corpus): **`PPL = 3.0024`** (`mean_nll = 1.09942`), sanity hash `78ae04a60a3572e1` (`17 * 23 = 391`).
+
+### CUDA Kernel Profile (`torch.profiler`, `gpuq` job `176`)
+- **Single-user decode (`M=1`, 32 steps, `1,072.6 ms` self CUDA):**
+  - `61.9%` BF16 GEMM/cuBLAS (`nvjet_sm110`), `15.1%` `MarlinExperts` MoE, `13.3%` HyperConnection, `5.5%` Engram pinned lookup, `1.7%` GDN, `1.0%` Norm/RoPE, `1.0%` QSA.
+- **Single-user prefill (`~2k tokens`, `667.3 ms` self CUDA):**
+  - `38.6%` `MarlinExperts` W4A16 MoE, `15.1%` BF16 GEMM/cuBLAS, `13.3%` HyperConnection (`_hc_gate_mix` alone 5.5%), `8.8%` Engram, `7.8%` QSA Triton BF16, `7.7%` GDN.
+
+---
+
+## 3. Live Thor Silicon Validation of `Z841973620/vllm` SM110 Ideas + New Findings
+
+Upstream vLLM's `is_device_capability_family(100)` computes `(cap // 10) == 10`, returning **`False`** on Thor `(11, 0)`.
+
+### 3.1 Commit 1 (`5e333022ec59`): Fused Qwen4 HC `tcgen05` Kernels — **VALIDATED ON THOR**
+- **Changes committed in this fork:** `CMakeLists.txt` (`ARCHS 13.0: 10.0f 11.0f`), `csrc/qwen4_exp/hc_down_silu.cu`, `csrc/qwen4_exp/hc_up_gate_mix.cu`, `vllm/models/qwen4_exp/nvidia/ops/hc.py`, `vllm/models/qwen4_exp/nvidia/hyperconnection.py`.
+- **Compilation (`gpuq` job `179`):** CUDA 13.2 `nvcc`/`ptxas` compiles both kernels cleanly for `sm_110f` (`sm_110`) and `sm_110a`.
+- **Live Thor numerics (`H=2048, R=256, HC=4`, `M=1..2048`):**
+  - `hc_down_silu` (`tcgen05`): **PASS**, `cos = 1.000000`, zero NaNs, `max_abs = 0.0` at `M=1`, `<= 7.8e-3` (BF16 ULP) up to `M=2048`.
+  - `hc_up_gate_mix` (`tcgen05`): **PASS**, `cos = 1.000000`, zero NaNs, `mean_abs <= 9.2e-8`, `max_abs <= 3.9e-3`.
+  - `hc_up_gate_mix_small_m` (CuTe DSL, previously bypassed on Thor!): **PASS**, `cos = 1.000000`, `max_abs <= 1.9e-6`.
+- **Live Thor microbenchmarks (20 SMs — critical Thor-specific crossover!):**
+  - `hc_up_gate_mix`: `M=1`: unfused `78.6 µs` → **`small_m` `9.6 µs` (8.19×)**; `M=2..32`: `71–78 µs` → `21–25 µs` (**3.3–3.6×**); `M=2048`: `577.6 µs` → **`tcgen05` `176.9 µs` (3.27×)**.
+  - `hc_down_silu`: `M=1`: **`cute` `21.4 µs`** vs unfused `43.2 µs` vs `tcgen05` `95.8 µs`; `M=4..128`: **unfused cuBLAS `42–65 µs` beats both `cute` (`55–121 µs`) and `tcgen05` (`99–106 µs`)**; `M=512..2048`: **`tcgen05` wins** (`138.2 µs` vs `145.5 µs` at `M=512`, `285.2 µs` vs `322.0 µs` at `M=2048`).
+  - **Fork policy:** On SM110 we use `M <= 2` CuTe DSL, `3 <= M < 512` unfused cuBLAS, `M >= 512` `tcgen05` (do NOT reuse B200's `M >= 20` cutoff on 20-SM Thor).
+- **End-to-end impact (`gpuq` job `186`):** Cuts 32k cold prefill TTFT **`6,179 ms → 5,911 ms` (-268 ms / 4.3% faster)**, 16k cold prefill **`3,111 → 2,999 ms` (-3.6%)**, 32k cached **`287 → 267 ms` (-7.0%)**, with `PPL 3.0024 → 3.0018` (`-0.02%`).
+
+### 3.2 Commit 2 (`0d6e31dedf13`): NVFP4 QSA PrimTS on Thor — **BLOCKED IN FLASHINFER 0.7.6.post1**
+- Tested live in `gpuq` job `182`: FlashInfer's `prims_ts_q_token_kv_block_sparse_metadata_head_aware` JIT compiled for SM110, *but* `flashinfer/attention/prims_ts/{decode,context}.py` explicitly checks `capability not in ((10, 0), (10, 3), (10, 7))` and raises:
+  `NotImplementedError: attention-ts decode requires an SM100a/B200, SM103a/B300 or SM107a/Rubin GPU; device cuda:0 has compute capability (11, 0)`.
+- Upstream vLLM `main` routes SM110 `--kv-cache-dtype nvfp4` to Triton split-K (`use_nvfp4_triton = True`) as a result.
+
+### 3.3 Commit 3 (`f1a0782ffefa`): FA4 CuTe FP8 Gate on SM110 — **VALIDATED ON THOR**
+- **Change committed in this fork:** `cmake/external_projects/vllm_flash_attn.cmake` widens `assert arch // 10 == 10 or native_fp8,` → `assert arch // 10 in [10, 11] or native_fp8,`.
+- **Live Thor validation (`gpuq` job `180`, causal GQA `H=16, H_kv=2`):**
+  - `D=128, S=128..4096`: **PASS** (`cos=0.99931–0.99938`, zero NaNs).
+  - `D=256, S=1024`: BF16 `427.7 µs` → **FP8 `392.0 µs` (1.09×)**, `cos=0.99937`.
+  - `D=256, S=4096`: BF16 `989.9 µs` → **FP8 `829.1 µs` (1.19×)**, `cos=0.99934`.
+
+### 3.4 New Discovery: Thor `(11, 0)` DRAM-Cold Skinny GEMM Plans (`low_latency_gemm.py`)
+- Added `QWEN4_EXP_SM110_GEMM_PLANS` (15 shapes tuned via L2-flushed 128 MB buffer sweep in `gpuq` job `182`), beating cuBLAS by **1.08×–1.64×** in isolation (e.g. `(9856, 2048)`: `303.5 → 185.1 µs` at `218 GB/s`; `(2048, 4096)`: `138.8 → 99.1 µs`).
+- Note: inside a full CUDA graph, back-to-back BF16 kernels already saturate Thor's unified DRAM controller, so lossless single-user decode stays near the `5.04 GB / 215 GB/s` bandwidth ceiling until weight bytes are reduced or amortized via speculative decoding.
+
+---
+
+## 4. MTP Speculative Decoding Sweep (`gpuq` jobs `184`, `185`, `186`)
+
+Using native `Qwen4ExpMTP` (`mtp_num_hidden_layers=1`) with lossless NVFP4 draft head (`"draft_lm_head_quantization": "nvfp4"`). Every depth produced bit-identical `sanity` output hash `78ae04a60a3572e1`.
+
+| Workload (`c=1`) | Baseline (`k=0`) | MTP `k=3` | **MTP `k=5`** | MTP `k=7` | MTP `k=10` |
+|---|---:|---:|---:|---:|---:|
+| `code_1k_cold` | 42.7 t/s | 57.3 t/s | 69.9 t/s | **77.1 t/s** | 64.5 t/s |
+| `code_4k_cold` | 42.5 t/s | **72.7 t/s** | 68.1 t/s | 67.7 t/s | 52.4 t/s |
+| `repo_16k_cold` | 42.5 t/s | 70.8 t/s | 71.7 t/s | **71.9 t/s** | 65.3 t/s |
+| `repo_16k_cached` | 42.4 t/s | 77.1 t/s | **81.5 t/s** | 71.1 t/s | 59.3 t/s |
+| `repo_32k_cold` | 42.4 t/s | 92.5 t/s | **105.0 t/s** | 84.0 t/s | 85.8 t/s |
+| `repo_32k_cached` | 42.3 t/s | 90.4 t/s | **97.0 t/s** | 85.4 t/s | 72.9 t/s |
+| `reasoning_1k_think` | 42.8 t/s | 85.8 t/s | **86.3 t/s** | 72.9 t/s | 81.8 t/s |
+| Steady step ITL p50 | 23.4 ms | 34.7 ms | 42.0 ms | 48.7 ms | 57.9 ms |
+
+### Key MTP Finding: Why Each Draft Step Costs `~3.5 ms`
+- Steady-state step latency scales linearly: `23.4 ms + 3.5 ms * k`.
+- Root cause found in startup logs: `mtp.layers.0.mlp.experts` is **unquantized BF16** in the checkpoint (excluded by `modelopt_mixed`), so the drafter falls back to untuned BF16 `TritonExperts` (`fused_moe_kernel`, causing both lazy Triton JIT spikes on the first ~400 tokens and high draft latency).
+- Confirmed in `gpuq` job `187` (Runs 1 & 2): passing `speculative_config.quantization = "nvfp4_per_token"` or `"fp8_per_channel"` is currently ignored by `Qwen4ExpMTP` when loading from a `modelopt_mixed` checkpoint — `model.layers.[0].mlp.experts` stayed `TritonExperts`! **Next fix in our fork:** wire online quantization for `mtp.layers.0` in `vllm/models/qwen4_exp/nvidia/mtp.py` so the drafter's MoE uses `MarlinExperts` NVFP4 (eliminating both the `~2 GiB` BF16 drafter overhead and the `fused_moe_kernel` JIT spike).
+
+---
+
+## 5. Selective Online Layer Quantization (`gpuq` job `187`)
+
+Quantizing the `3.85 GB` of unquantized BF16 target projections at load time via `--quantization-config '{"targets": ...}'` while keeping HyperConnection (`hc_*`), MoE routers (`mlp.gate`), and tiny gates (`in_proj_ba`, `shared_expert_gate`) in BF16.
+
+| Run Tag | Quantized Target Layers (161 layers) | Steady Step ITL (`k=5`) | `16k` Cached Dec | `32k` Cold Dec | `reasoning_1k` Dec | `32k` Cold TTFT | Exact PPL (Δ vs 3.0024) | 8-Task Score |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| `baseline_v036_bf16` | None (stock `0.36.0`, no MTP) | 23.4 ms | 42.4 t/s | 42.4 t/s | 42.8 t/s | 6,015 ms | 3.0024 (ref) | 8/8* |
+| `sm110_kernels_mtp5` | None (SM110 kernels + MTP `k=5`) | 41.4 ms | 76.6 t/s | 83.8–105 t/s | 86.3 t/s | 5,911 ms | 3.0018 (-0.02%) | 8/8* |
+| **`quant_fp8_dense_mtp5`** | **`linear_attn` + `self_attn` + `shared_expert` + `lm_head` → `fp8_per_channel`** (`CutlassFp8LinearKernel`) | **38.4 ms** | **84.0 t/s** | **98.8 t/s** | **92.7 t/s** | **5,829 ms** | **3.0165 (+0.47%)** | **8/8** |
+| `quant_nvfp4_dense_fp8lm_mtp5` | `linear_attn` + `self_attn` + `shared_expert` → `nvfp4_weight_only` (Marlin W4A16) + `lm_head` → `fp8_per_channel` | *running* | *running* | *running* | *running* | *running* | *running* | *running* |
+
+*\*Baseline ran with `max_tokens=160` before increasing eval limit to `320`.*
+
+---
+
+## 6. Next Steps
+1. Record Run 4 (`quant_nvfp4_dense_fp8lm_mtp5` — W4A16 Marlin NVFP4 on all 160 dense linears + FP8 `lm_head`) speed & PPL results from `gpuq` job `187`.
+2. Fix `mtp.py` so `mtp.layers.0.mlp.experts` (and optionally its linears) quantize cleanly to NVFP4/FP8 instead of falling back to BF16 `TritonExperts`, then re-sweep `k = 5, 7, 10`!
+3. Test `--kv-cache-dtype fp8` and `--kv-cache-dtype nvfp4` (Triton split-K) for long-context capacity & speed.
+4. Commit and push every verified step to `maxwbuckley/vllm` (`thor/qwen4-sm110-opts`).

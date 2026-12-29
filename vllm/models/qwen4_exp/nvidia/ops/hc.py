@@ -209,13 +209,30 @@ SM100_DOWN_MIN_M: dict[tuple[int, int], int] = {
     (2048, 256): 20,
 }
 
+# On Jetson AGX Thor (SM110, 20 SMs), isolated and DRAM-cold sweeps show:
+#   M <= 2:       CuTe DSL hc_down_silu wins (21.4 us vs 43.2 us cuBLAS)
+#   3 <= M < 512: unfused cuBLAS + hc_silu wins (42-65 us vs 99-106 us tcgen05)
+#   M >= 512:     tcgen05 hc_down_silu_sm100 wins (138-285 us vs 146-322 us)
+SM110_DOWN_MIN_M: dict[tuple[int, int], int] = {
+    (2560, 320): 512,
+    (2048, 256): 512,
+}
+SM110_CUTEDSL_DOWN_MAX_M: int = 2
+
+
+def _is_tcgen05_arch() -> bool:
+    """SM100 family (10.x) and SM110 (Jetson AGX Thor) share tcgen05/TMEM."""
+    return current_platform.is_device_capability_family(
+        100
+    ) or current_platform.is_device_capability(110)
+
 
 def hc_down_silu_sm100_supported(
     w_down: torch.Tensor, rank: int, hc_count: int
 ) -> bool:
     return (
         hasattr(torch.ops._C, "qwen4_exp_hc_down_silu")
-        and current_platform.is_device_capability_family(100)
+        and _is_tcgen05_arch()
         and hc_count == 4
         and w_down.dtype == torch.bfloat16
         and w_down.ndim == 2
@@ -455,7 +472,7 @@ def hc_up_gate_mix_small_m_supported(w_up: torch.Tensor, hc_count: int) -> bool:
 
 def hc_up_gate_mix_tcgen05_supported(w_up: torch.Tensor, hc_count: int) -> bool:
     return (
-        current_platform.is_device_capability_family(100)
+        _is_tcgen05_arch()
         and hasattr(torch.ops._C, "qwen4_exp_hc_up_gate_mix")
         and hc_count == 4
         and w_up.dtype == torch.bfloat16

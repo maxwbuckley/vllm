@@ -40,6 +40,8 @@ from ..common.hyperconnection import (
 from .ops.cute_dsl.hc_down_silu import MAX_FUSED_M, hc_down_silu
 from .ops.hc import (
     SM100_DOWN_MIN_M,
+    SM110_CUTEDSL_DOWN_MAX_M,
+    SM110_DOWN_MIN_M,
     BlockOutput,
     GatedSharedMoEOutput,
     grouped_gemma_rmsnorm,
@@ -169,11 +171,14 @@ class GatedResidual(nn.Module):
         self._use_hc_up_gate_mix_triton = not batch_invariant and (
             hc_up_gate_mix_triton_supported(w_up, self.hc_count)
         )
-        self._sm100_down_min_m = SM100_DOWN_MIN_M.get(
-            (self.hidden_size, self.hc_lowrank), 9
+        self._is_sm110 = current_platform.is_device_capability(110)
+        down_min_table = SM110_DOWN_MIN_M if self._is_sm110 else SM100_DOWN_MIN_M
+        self._sm100_down_min_m = down_min_table.get(
+            (self.hidden_size, self.hc_lowrank), 512 if self._is_sm110 else 9
         )
         if self._use_hc_up_gate_mix_small_m and (
             current_platform.is_device_capability_family(100)
+            or self._is_sm110
             or current_platform.is_device_capability(90)
             or current_platform.is_device_capability_family(120)
             or current_platform.is_device_capability_family(80)
@@ -208,7 +213,10 @@ class GatedResidual(nn.Module):
             return hc_down_silu_sm100(
                 xn, self.input_mix_weight_down_block_inject.weight
             )
-        cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
+        if self._is_sm110:
+            cutedsl_max_m = SM110_CUTEDSL_DOWN_MAX_M
+        else:
+            cutedsl_max_m = self._sm100_down_min_m - 1 if use_sm100 else MAX_FUSED_M
         if (
             is_plain_linear
             and self._use_hc_down_silu
@@ -243,16 +251,25 @@ class GatedResidual(nn.Module):
         # LoRA wraps the module after __init__; its delta must not be skipped.
         lora = not isinstance(self.input_mix_weight_up, ReplicatedLinear)
         sm100 = current_platform.is_device_capability_family(100)
+        sm110 = self._is_sm110
         sm90 = current_platform.is_device_capability(90)
         sm120 = current_platform.is_device_capability_family(120)
         sm80 = current_platform.is_device_capability_family(80)
 
-        if not lora and sm100 and self._use_hc_up_gate_mix_tcgen05:
+        if not lora and (sm100 or sm110) and self._use_hc_up_gate_mix_tcgen05:
             if num_tokens <= 32:
                 from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
 
                 return hc_up_gate_mix_small_m(lowrank, xn, w_up)
             return hc_up_gate_mix_tcgen05(lowrank, xn, w_up)
+
+        if not lora and sm110:
+            if self._use_hc_up_gate_mix_small_m and num_tokens <= 32:
+                from .ops.cute_dsl.hc_up_gate_mix_small_m import hc_up_gate_mix_small_m
+
+                return hc_up_gate_mix_small_m(lowrank, xn, w_up)
+            if self._use_hc_up_gate_mix_triton and num_tokens > 32:
+                return hc_up_gate_mix_triton(lowrank, xn, w_up)
 
         if not lora and sm120:
             if self._use_hc_up_gate_mix_small_m and num_tokens <= 32:

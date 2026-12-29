@@ -773,8 +773,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
   )
 
   # Qwen4Exp HyperConnection up projection + gate mix (tcgen05).
+  # SM110 (Thor) shares the SM100 tcgen05/TMEM model; name 11.0f alongside 10.0f.
   optional_cuda_sources(qwen4_exp_hc
-    ARCHS 13.0: 10.0f
+    ARCHS 13.0: 10.0f 11.0f
     SRCS "csrc/qwen4_exp/hc_up_gate_mix.cu" "csrc/qwen4_exp/hc_down_silu.cu"
     DEFINES VLLM_ENABLE_QWEN4_EXP_HC_UP_GATE_MIX=1
   )
