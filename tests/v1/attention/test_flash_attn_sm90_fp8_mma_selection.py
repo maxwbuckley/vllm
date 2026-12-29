@@ -37,6 +37,11 @@ def _device(capability, *, head_size, kv_cache_dtype, fa_version=None, dcp=1):
     platform.is_rocm.return_value = False
     platform.is_cuda.return_value = True
     platform.get_device_capability.return_value = capability
+    platform.is_device_capability.side_effect = lambda cap, device_id=0: (
+        (capability == cap)
+        if isinstance(cap, tuple)
+        else (capability.to_int() == cap)
+    )
     platform.is_device_capability_family.side_effect = lambda family, device_id=0: (
         capability.to_int() // 10 == family // 10
     )

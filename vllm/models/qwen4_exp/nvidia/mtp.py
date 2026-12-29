@@ -32,7 +32,6 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
-from vllm.platforms import current_platform
 from vllm.model_executor.models.interfaces import (
     SupportsHCSP,
     SupportsPP,
@@ -53,6 +52,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled

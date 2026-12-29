@@ -174,10 +174,11 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
 def _is_thor_sm110() -> bool:
     """True only on NVIDIA Jetson AGX Thor (CUDA SM110) without initializing CUDA."""
     from vllm.platforms import current_platform
-    from vllm.platforms.cuda import NvmlCudaPlatform
 
     if not current_platform.is_cuda():
         return False
+    from vllm.platforms.cuda import NvmlCudaPlatform
+
     if isinstance(current_platform, NvmlCudaPlatform):
         return current_platform.is_device_capability(110)
     # Non-NVML CUDA (e.g., Jetson Tegra without NVML): inspect device-tree

@@ -7,7 +7,6 @@ from __future__ import annotations
 import subprocess
 import sys
 from dataclasses import dataclass
-from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -326,7 +325,25 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
     assert seen_calls == [kNvfp4DynamicToken]
     assert method_rocm.per_token_activation is True
 
-    # 3. Non-SM100/SM110 CUDA (e.g. SM121 / SM90) -> still rejected
+    # 3. Direct reload mode resolves matching None activation on CUDA SM110
+    from vllm.config.quantization import _ONLINE_SHORTHANDS
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.layers.quantization.online import base as obase
+
+    monkeypatch.setattr(
+        onvfp4,
+        "current_platform",
+        _fake_platform(is_cuda=True, cap=(11, 0), is_rocm=False),
+    )
+    cfg = obase.OnlineQuantizationConfig(_ONLINE_SHORTHANDS["nvfp4_per_token"])
+    resolved = cfg.resolve_quant_method_cls(RoutedExperts, "model.layers.0.mlp.experts")
+    assert resolved is not None
+    _, _, _, qspec, qcls = resolved
+    assert qcls is onvfp4.Nvfp4OnlineMoEMethod
+    assert qspec.activation is None
+    assert obase._default_activation_quant_key(qcls) is None
+
+    # 4. Non-SM100/SM110 CUDA (e.g. SM121 / SM90) -> still rejected
     monkeypatch.setattr(
         onvfp4,
         "current_platform",
@@ -587,7 +604,10 @@ def test_fuzz_fa4_fp8_sm110():
                 causal=True,
             )[0]
         except AssertionError as exc:
-            pytest.skip(f"Installed FA4 wheel lacks SM110 FP8 gate: {exc}")
+            msg = str(exc)
+            if "FP8" in msg or "SM100" in msg or "arch" in msg:
+                pytest.skip(f"Installed FA4 wheel lacks SM110 FP8 gate: {exc}")
+            raise
 
         qf = (q.float() * dq).transpose(1, 2)
         kf = (k.float() * dk).transpose(1, 2).repeat_interleave(4, dim=1)

@@ -110,6 +110,14 @@ class OnlineQuantizationSource(StrEnum):
     targets = "targets"
 
 
+def _default_activation_quant_key(quant_method_cls: type) -> QuantKey | None:
+    """Resolve a method's platform-aware default activation QuantKey."""
+    default_fn = getattr(quant_method_cls, "default_activation_quant_key", None)
+    if callable(default_fn):
+        return default_fn()
+    return getattr(quant_method_cls, "activation_quant_key", None)
+
+
 # Online dispatch tables, keyed by the QuantSpec.weight QuantKey.
 _ONLINE_LINEAR_METHODS: dict[QuantKey, type] = {
     kFp8StaticTensorSym: Fp8PerTensorOnlineLinearMethod,
@@ -450,12 +458,11 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 "`int8_per_group_32`."
             )
         explicit = "activation" in quant_spec.fields_set
+        default_act = _default_activation_quant_key(quant_method_cls)
         quant_spec = QuantSpec(
             weight=quant_spec.weight,
             activation=quant_method_cls.resolve_activation_quant_key(
-                quant_spec.activation
-                if explicit
-                else getattr(quant_method_cls, "activation_quant_key", None),
+                quant_spec.activation if explicit else default_act,
                 explicit=explicit,
             ),
             # Carried so `get_quant_method` can wrap the method in
@@ -581,12 +588,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 target_pattern,
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
-            default_fn = getattr(quant_method_cls, "default_activation_quant_key", None)
-            default = (
-                default_fn()
-                if callable(default_fn)
-                else getattr(quant_method_cls, "activation_quant_key", None)
-            )
+            default = _default_activation_quant_key(quant_method_cls)
             if envs.VLLM_RELOAD_MODE == "direct":
                 method = checkpoint_method(layer, quant_spec, default)
                 if method is None:
