@@ -346,7 +346,7 @@ def test_fa4_fp8_kv_gate_sm110_and_non_thor(monkeypatch):
     monkeypatch.setattr(
         fa_utils, "current_platform", _fake_platform(is_cuda=True, cap=(11, 0))
     )
-    assert fa_utils.flash_attn_supports_fp8() is True
+    assert fa_utils.flash_attn_supports_kv_cache_dtype("fp8") is True
 
     # ROCm gfx1100 reporting (11, 0) must stay False
     monkeypatch.setattr(
@@ -354,13 +354,13 @@ def test_fa4_fp8_kv_gate_sm110_and_non_thor(monkeypatch):
         "current_platform",
         _fake_platform(is_cuda=False, cap=(11, 0), is_rocm=True),
     )
-    assert fa_utils.flash_attn_supports_fp8() is False
+    assert fa_utils.flash_attn_supports_kv_cache_dtype("fp8") is False
 
     # SM120 must stay False
     monkeypatch.setattr(
         fa_utils, "current_platform", _fake_platform(is_cuda=True, cap=(12, 0))
     )
-    assert fa_utils.flash_attn_supports_fp8() is False
+    assert fa_utils.flash_attn_supports_kv_cache_dtype("fp8") is False
 
 
 # ---------------------------------------------------------------------------
@@ -525,17 +525,19 @@ def test_fuzz_hc_kernels_sm110():
 
 @requires_thor
 def test_fuzz_skinny_gemm_sm110():
+    from vllm.model_executor.kernels.linear.cute_dsl.skinny_gemm import (
+        shape_dynamic_skinny_gemm,
+    )
     from vllm.models.qwen4_exp.nvidia.low_latency_gemm import (
         QWEN4_EXP_SM110_GEMM_PLANS,
     )
-    from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.skinny_gemm import skinny_gemm
 
     torch.manual_seed(123)
     for (n, k), m_map in QWEN4_EXP_SM110_GEMM_PLANS.items():
         w = torch.randn(n, k, device="cuda", dtype=torch.bfloat16) * 0.05
         for m, cfg in m_map.items():
             x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16) * 0.5
-            out = skinny_gemm(x, w, cfg)
+            out = shape_dynamic_skinny_gemm(x, w, cfg)
             ref = F.linear(x, w)
             _assert_numerics(
                 out,
@@ -575,7 +577,7 @@ def test_fuzz_fa4_fp8_sm110():
         k_descale = torch.full((1, 2), dk, device="cuda", dtype=torch.float32)
         v_descale = torch.full((1, 2), dv, device="cuda", dtype=torch.float32)
         try:
-            out, _ = fa4._flash_attn_fwd(
+            out = fa4._flash_attn_fwd(
                 q,
                 k,
                 v,
@@ -583,7 +585,7 @@ def test_fuzz_fa4_fp8_sm110():
                 k_descale=k_descale,
                 v_descale=v_descale,
                 causal=True,
-            )
+            )[0]
         except AssertionError as exc:
             pytest.skip(f"Installed FA4 wheel lacks SM110 FP8 gate: {exc}")
 
