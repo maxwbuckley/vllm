@@ -84,6 +84,7 @@ def stub(monkeypatch):
 
         monkeypatch.setattr(frontend_selection, "lookup_model_facts", lookup)
         monkeypatch.setattr(frontend_selection, "rust_dry_run", run)
+        monkeypatch.setattr(frontend_selection, "_is_thor_sm110", lambda: False)
 
     return install
 

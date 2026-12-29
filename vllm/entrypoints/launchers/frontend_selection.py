@@ -170,6 +170,13 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
     return None
 
 
+def _is_thor_sm110() -> bool:
+    """True only on NVIDIA Jetson AGX Thor (CUDA SM110)."""
+    from vllm.platforms import current_platform
+
+    return current_platform.is_cuda() and current_platform.is_device_capability(110)
+
+
 def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | None:
     """A configuration the Rust frontend could serve but `auto` does not route
     to it yet (rule 3).
@@ -188,13 +195,11 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
     if plugins := [p for p in plugins if not _frontend_neutral(p)]:
         return f"general-plugin: {', '.join(p.name for p in plugins)}"
     if facts.supports_multimodal_inputs:
-        from vllm.platforms import current_platform
-
         # On Jetson AGX Thor (SM110), default to the Rust frontend whenever
         # vllm-rs dry-run supports the configuration, avoiding Python tokenizer
         # and SSE overhead on the unified LPDDR5X bus (opt out with
         # VLLM_USE_RUST_FRONTEND=0).
-        if not current_platform.is_device_capability(110):
+        if not _is_thor_sm110():
             return "multimodal"
     if facts.mistral_tokenizer:
         return "mistral-tokenizer"

@@ -100,20 +100,31 @@ def test_rust_frontend_default_on_thor_only(monkeypatch):
     monkeypatch.setattr(fs, "_overridden_platform_hooks", lambda: [])
     monkeypatch.setattr(fs, "_third_party_plugins", lambda group: [])
 
-    # On Thor (11, 0): multimodal is NOT excluded by outside_rollout_scope
+    # On Thor (CUDA SM110): multimodal is NOT excluded by outside_rollout_scope
     monkeypatch.setattr(
         platforms,
         "current_platform",
-        SimpleNamespace(is_device_capability=lambda c: c == 110),
+        SimpleNamespace(is_cuda=lambda: True, is_device_capability=lambda c: c == 110),
     )
+    assert fs._is_thor_sm110() is True
     assert fs.outside_rollout_scope(args, facts) is None
 
-    # On non-Thor (e.g. SM100 / SM90): upstream behavior unchanged
+    # On non-Thor CUDA (e.g. SM100 / SM90): upstream behavior unchanged
     monkeypatch.setattr(
         platforms,
         "current_platform",
-        SimpleNamespace(is_device_capability=lambda c: False),
+        SimpleNamespace(is_cuda=lambda: True, is_device_capability=lambda c: False),
     )
+    assert fs._is_thor_sm110() is False
+    assert fs.outside_rollout_scope(args, facts) == "multimodal"
+
+    # On non-CUDA (CPU / ROCm / XPU): upstream behavior unchanged
+    monkeypatch.setattr(
+        platforms,
+        "current_platform",
+        SimpleNamespace(is_cuda=lambda: False, is_device_capability=lambda c: True),
+    )
+    assert fs._is_thor_sm110() is False
     assert fs.outside_rollout_scope(args, facts) == "multimodal"
 
 
@@ -190,7 +201,7 @@ def test_online_nvfp4_moe_sm110_selects_weight_only(monkeypatch):
     monkeypatch.setattr(
         onvfp4.OnlineMoEMethodBase, "__init__", lambda self, moe: setattr(self, "moe", moe)
     )
-    method = onvfp4.Nvfp4PerTokenOnlineMoEMethod(moe=SimpleNamespace())
+    method = onvfp4.Nvfp4OnlineMoEMethod(moe=SimpleNamespace())
     assert seen_calls == [None]
     assert method.nvfp4_backend == NvFp4MoeBackend.MARLIN
     assert method.per_token_activation is False
@@ -206,7 +217,7 @@ def test_online_nvfp4_moe_sm110_selects_weight_only(monkeypatch):
         ),
     )
     with pytest.raises(ValueError, match="SM100/SM110"):
-        onvfp4.Nvfp4PerTokenOnlineMoEMethod(moe=SimpleNamespace())
+        onvfp4.Nvfp4OnlineMoEMethod(moe=SimpleNamespace())
 
 
 def test_fa4_cmake_widens_fp8_gate():
