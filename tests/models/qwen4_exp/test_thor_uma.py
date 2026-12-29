@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import gc
-import random
 from types import SimpleNamespace
 
 import pytest
@@ -194,123 +193,9 @@ def test_registered_host_unregister_failure_retains_mapping(monkeypatch):
     assert host_memory._LEAKED_REGISTERED_MAPPINGS.pop() is sentinel
 
 
-@pytest.mark.parametrize(
-    "is_cuda, cap, row_bytes, expect_u32",
-    [
-        (True, (11, 0), 256, True),  # Thor SM110 aligned -> u32 kernel
-        (True, (11, 0), 258, False),  # Thor SM110 odd width -> u8 fallback
-        (True, (10, 0), 256, False),  # SM100 -> untouched u8 kernel
-        (True, (9, 0), 256, False),  # SM90 -> untouched u8 kernel
-        (False, (11, 0), 256, False),  # ROCm gfx1100 -> untouched u8 kernel
-    ],
-)
-def test_lookup_from_pinned_dispatch_isolation(
-    monkeypatch, is_cuda, cap, row_bytes, expect_u32
-):
-    from vllm.models.qwen4_exp.common import ngram_embedding as ne
-
-    monkeypatch.setattr(
-        ne,
-        "current_platform",
-        _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
-    )
-    called: list[str] = []
-
-    class _FakeKernel:
-        def __init__(self, tag: str) -> None:
-            self.tag = tag
-
-        def __getitem__(self, grid):
-            return lambda *args, **kwargs: called.append(self.tag)
-
-    monkeypatch.setattr(
-        ne, "_lookup_ple_embedding_from_pinned_u32_kernel", _FakeKernel("u32")
-    )
-    monkeypatch.setattr(
-        ne, "_lookup_ple_embedding_from_pinned_kernel", _FakeKernel("u8")
-    )
-
-    weight = torch.zeros((4, row_bytes), dtype=torch.uint8)
-    output = torch.zeros((2, row_bytes), dtype=torch.uint8)
-    ids = torch.tensor([0, 1], dtype=torch.int64)
-    layer = SimpleNamespace(
-        embedding_dim=row_bytes,
-        weight=weight,
-        _uva_weight=weight,
-        shard_indices=SimpleNamespace(org_vocab_start_index=0, org_vocab_end_index=4),
-    )
-    method = ne.Qwen4ExpPLEUnquantizedEmbeddingMethod()
-    method.lookup_from_pinned(layer, ids, output)
-    assert called == (["u32"] if expect_u32 else ["u8"])
-
-
 # ---------------------------------------------------------------------------
 # Live Thor SM110 GPU Tests
 # ---------------------------------------------------------------------------
-
-
-@requires_thor
-def test_pinned_ple_u32_dispatch_matches_u8_for_fp8_and_bf16_sm110():
-    from vllm.models.qwen4_exp.common.ngram_embedding import (
-        Qwen4ExpPLEFp8EmbeddingMethod,
-        Qwen4ExpPLEUnquantizedEmbeddingMethod,
-        _lookup_ple_embedding_from_pinned_kernel,
-        _registered_host_table,
-    )
-    from vllm.triton_utils import triton
-
-    torch.cuda.init()
-    rng = random.Random(2026)
-    torch.manual_seed(7)
-    for dtype, method in (
-        (torch.float8_e4m3fn, Qwen4ExpPLEFp8EmbeddingMethod()),
-        (torch.bfloat16, Qwen4ExpPLEUnquantizedEmbeddingMethod()),
-    ):
-        for _ in range(4):
-            vocab_start = rng.choice([0, 37, 128])
-            local_vocab = rng.choice([64, 257])
-            vocab_end = vocab_start + local_vocab
-            emb_dim = rng.choice([64, 128, 192, 256])
-            num_rows = rng.choice([1, 7, 64, 193])
-
-            host_tbl = _registered_host_table(local_vocab, emb_dim, dtype)
-            assert host_tbl is not None and host_tbl.is_pinned()
-            raw = torch.randint(
-                0,
-                256,
-                (local_vocab, emb_dim * dtype.itemsize),
-                dtype=torch.uint8,
-            )
-            host_tbl.view(torch.uint8).reshape(local_vocab, -1).copy_(raw)
-            uva_w = current_platform.get_accelerator_view_from_cpu_tensor(host_tbl)
-
-            ids = torch.randint(
-                0, vocab_end + 16, (num_rows,), dtype=torch.int64, device="cuda"
-            )
-            out_prod = torch.empty((num_rows, emb_dim), dtype=dtype, device="cuda")
-            out_u8 = torch.empty((num_rows, emb_dim), dtype=dtype, device="cuda")
-
-            layer = SimpleNamespace(
-                embedding_dim=emb_dim,
-                weight=host_tbl,
-                _uva_weight=uva_w,
-                shard_indices=SimpleNamespace(
-                    org_vocab_start_index=vocab_start,
-                    org_vocab_end_index=vocab_end,
-                ),
-            )
-            method.lookup_from_pinned(layer, ids, out_prod)
-            row_bytes = emb_dim * dtype.itemsize
-            _lookup_ple_embedding_from_pinned_kernel[(num_rows,)](
-                uva_w,
-                ids,
-                out_u8,
-                row_bytes,
-                vocab_start,
-                vocab_end,
-                BLOCK_D=triton.next_power_of_2(row_bytes),
-            )
-            assert torch.equal(out_prod.view(torch.uint8), out_u8.view(torch.uint8))
 
 
 @requires_thor
@@ -344,8 +229,14 @@ def test_sm110_l2_cached_uva_buffer_coherency_views_and_growth():
         assert torch.equal(gpu_view.cpu(), vals + 1)
         del gpu_view, raw
 
-    # Exercise UvaBufferPool growth & reallocation under live GPU reads.
-    pool = UvaBufferPool(8, torch.int32, max_concurrency=2)
+    # Exercise repeated CPU rewrite -> GPU L2 read coherency on reused pool
+    # slots (no reallocation) before exercising growth.
+    pool = UvaBufferPool(16, torch.int32, max_concurrency=2)
+    for step in range(24):
+        src = torch.full((16,), step * 7 + 3, dtype=torch.int32)
+        uva = pool.copy_to_uva(src)
+        gpu_sum = int(uva.sum().item())
+        assert gpu_sum == int(src.sum().item()), f"L2 coherency mismatch at step {step}"
     for n in (4, 8, 32, 128):
         src = torch.arange(n, dtype=torch.int32)
         uva = pool.copy_to_uva(src)

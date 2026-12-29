@@ -221,6 +221,7 @@ def alloc_registered_host_cpu_tensor(
             -1, alloc_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
         )
         mapping.madvise(mmap.MADV_DONTFORK)
+        exclude_from_core_dump(mapping)
         owner = np.frombuffer(mapping, dtype=np.uint8)
         ptr = owner.ctypes.data
         err = register_host_range(ptr, alloc_bytes)

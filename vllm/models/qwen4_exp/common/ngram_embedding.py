@@ -299,26 +299,6 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
     ) -> None:
         """Copy the ETP-owned rows for `ids` from pinned host memory."""
         row_bytes = layer.embedding_dim * layer.weight.element_size()
-        if (
-            current_platform.is_cuda()
-            and current_platform.is_device_capability(110)
-            and row_bytes % 4 == 0
-            and layer._uva_weight.is_contiguous()
-            and output.is_contiguous()
-            and layer._uva_weight.data_ptr() % 4 == 0
-            and output.data_ptr() % 4 == 0
-        ):
-            row_words = row_bytes // 4
-            _lookup_ple_embedding_from_pinned_u32_kernel[(ids.numel(),)](
-                layer._uva_weight.reshape(-1).view(torch.uint8).view(torch.int32),
-                ids,
-                output.reshape(-1).view(torch.uint8).view(torch.int32),
-                row_words,
-                layer.shard_indices.org_vocab_start_index,
-                layer.shard_indices.org_vocab_end_index,
-                BLOCK_W=triton.next_power_of_2(row_words),
-            )
-            return
         _lookup_ple_embedding_from_pinned_kernel[(ids.numel(),)](
             layer._uva_weight,
             ids,
@@ -688,36 +668,6 @@ class Qwen4ExpPLEDeviceEmbedding(Qwen4ExpPLEEmbedding):
             ngram_ids.shape[0],
             slot_offset,
         )
-
-
-@triton.jit
-def _lookup_ple_embedding_from_pinned_u32_kernel(
-    weight_ptr: tl.pointer_type(tl.int32),  # type: ignore[valid-type]
-    ids_ptr,
-    output_ptr: tl.pointer_type(tl.int32),  # type: ignore[valid-type]
-    row_words,
-    tp_vocab_start,
-    tp_vocab_end,
-    BLOCK_W: tl.constexpr,
-):
-    """Copy 4-byte-aligned TP-owned PLE rows as int32 words from UVA memory."""
-    row_id = tl.program_id(0).to(tl.int64)
-    global_idx = tl.load(ids_ptr + row_id)
-    in_range = (global_idx >= tp_vocab_start) & (global_idx < tp_vocab_end)
-    local_idx = tl.where(in_range, global_idx - tp_vocab_start, 0)
-    offsets = tl.arange(0, BLOCK_W)
-    store_mask = offsets < row_words
-    load_mask = store_mask & in_range
-    values = tl.load(
-        weight_ptr + local_idx * row_words + offsets,
-        mask=load_mask,
-        other=0,
-    )
-    tl.store(
-        output_ptr + row_id * row_words + offsets,
-        values,
-        mask=store_mask,
-    )
 
 
 @triton.jit

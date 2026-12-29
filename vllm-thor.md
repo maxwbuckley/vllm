@@ -180,12 +180,15 @@ Controlled A/B (`gpuq` job `202`, identical FP8 dense+`lm_head` + Marlin W4A16 N
 | GPU KV Cache Capacity | 955k tokens (`0.70` util) | **1,082k tokens (`0.75` util)** | **+127k tokens (+13%)** |
 
 ### 7.2 Wave 2 UMA Optimizations Implemented (`thor/uma-arm64-opts`, strictly CUDA SM110-guarded)
-1. **Default `EngramConfig(cpu_offload=False)` on Thor UMA (`vllm/config/vllm.py`):** When `--engram-config` is omitted on CUDA SM110, automatically defaults to GPU-resident PLE tables (`cpu_offload=False`) with an info log; explicit `--engram-config '{"cpu_offload":true}'` still overrides.
-2. **THP Huge Pages + Vectorized `int32` Pinned PLE Lookup (`vllm/models/qwen4_exp/common/ngram_embedding.py`):** When `cpu_offload=True` is explicitly enabled on SM110, requests `MADV_HUGEPAGE` before `cudaHostRegister` and uses `_lookup_ple_embedding_from_pinned_u32_kernel` for 4-byte-aligned rows.
-3. **L2-Cached `cudaHostRegister` Backing for `UvaBuffer` on Thor (`vllm/v1/worker/gpu/buffer_utils.py`):** Per NVIDIA's CUDA for Tegra appnote (and `host_pinned_kv.py`), `cudaHostAlloc` (`pin_memory=True`) is uncached in the iGPU L2 cache; registering `UvaBuffer` host pages via `mmap` + `MADV_DONTFORK` + `cudaHostRegister` on SM110 enables GPU L2 caching with full CPU coherency.
+1. **Default `EngramConfig(cpu_offload=False)` on Thor UMA DP=1 (`vllm/config/vllm.py`):** When `--engram-config` is omitted on CUDA SM110 with `data_parallel_size <= 1`, automatically defaults to GPU-resident PLE tables (`cpu_offload=False`) with an info log; explicit `--engram-config '{"cpu_offload":true}'` and DP>1 still preserve host offload.
+2. **THP Huge Pages for Explicit `cpu_offload=True` (`vllm/models/qwen4_exp/common/ngram_embedding.py`):** Requests `MADV_HUGEPAGE` before `cudaHostRegister` on SM110 so multi-GiB pinned PLE tables use 2 MB huge pages instead of millions of 4 KB pages. *(Isolated `gpuq` job `208` microbenchmark showed Triton already vectorizes the existing `uint8` kernel at `11.16 µs` vs `16.68 µs` for a `uint32` variant, so the `uint8` kernel was kept unchanged.)*
+3. **L2-Cached `cudaHostRegister` Backing for `UvaBuffer` on Thor (`vllm/utils/host_memory.py`, `vllm/v1/worker/gpu/buffer_utils.py`):** Per NVIDIA's CUDA for Tegra appnote (and `host_pinned_kv.py`), `cudaHostAlloc` (`pin_memory=True`) is uncached in the iGPU L2 cache; registering `UvaBuffer` host pages via `mmap` + `MADV_DONTFORK` + `MADV_DONTDUMP` + `cudaHostRegister` on SM110 enables GPU L2 caching with full CPU coherency. Isolated `gpuq` job `208` GPU repeated-read microbenchmark on Thor:
+   - `4 KB`: `8.86 µs` (`cudaHostAlloc`) → **`8.34 µs` (`cudaHostRegister`, 1.06×)**
+   - `64 KB`: `15.57 µs` → **`13.78 µs` (1.13×)**
+   - `1024 KB`: `29.05 µs` → **`24.26 µs` (1.20×)**
 
-### 7.3 Wave 2 Sweep Results: MTP `k=5, 6, 7` + FP8 KV Cache (`gpuq` job `203`)
-All runs use Rust frontend (`vllm-rs`) + UMA GPU-resident PLE (`cpu_offload=False`) + L2-cached `cudaHostRegister` `UvaBuffer` + FP8 dense+`lm_head` + Marlin W4A16 NVFP4 MTP drafter (`gpu_memory_utilization=0.75`):
+### 7.3 Wave 2 Sweep Results: MTP `k=5, 6, 7` + FP8 KV Cache (`gpuq` jobs `202`, `203`)
+All runs use Rust frontend (`vllm-rs`) + UMA GPU-resident PLE (`cpu_offload=False`) + FP8 dense+`lm_head` + Marlin W4A16 NVFP4 MTP drafter (`gpu_memory_utilization=0.75`; `k=5` BF16 KV is from job `202` before `UvaBuffer` L2 caching, while `k=6`, `k=7`, and `FP8 KV` are from job `203` with L2-cached `UvaBuffer`):
 
 | Workload (`c=1`) | Baseline (`0.36.0`, BF16 KV, no MTP) | UMA PLE-GPU `k=5` (BF16 KV) | UMA PLE-GPU `k=6` (BF16 KV) | UMA PLE-GPU `k=7` (BF16 KV) | **UMA PLE-GPU `k=5` + FP8 KV** |
 |---|---:|---:|---:|---:|---:|
