@@ -72,9 +72,9 @@ typedef struct {
   thread_config_t tb_cfg;
 } exec_config_t;
 
-int get_scales_cache_size(thread_config_t const& th_config, int prob_m,
-                          int prob_n, int prob_k, int num_bits, int group_size,
-                          int stages) {
+int get_scales_cache_size(thread_config_t const& th_config, int /*prob_m*/,
+                          int /*prob_n*/, int /*prob_k*/, int /*num_bits*/,
+                          int group_size, int stages) {
   int tb_n = th_config.thread_n;
   int tb_k = th_config.thread_k;
 
@@ -90,10 +90,11 @@ int get_scales_cache_size(thread_config_t const& th_config, int prob_m,
   return tb_scales * stages;
 }
 
-int get_kernel_cache_size(thread_config_t const& th_config, bool m_block_size_8,
-                          int thread_m_blocks, int prob_m, int prob_n,
-                          int prob_k, int num_bits, int group_size, int has_zp,
-                          int is_zp_float, int stages) {
+int get_kernel_cache_size(thread_config_t const& th_config,
+                          bool /*m_block_size_8*/, int thread_m_blocks,
+                          int prob_m, int prob_n, int prob_k, int num_bits,
+                          int group_size, int has_zp, int is_zp_float,
+                          int stages) {
   int pack_factor = 32 / num_bits;
 
   // Get B size
@@ -171,6 +172,7 @@ MarlinFuncPtr get_marlin_kernel(const vllm::ScalarType a_type,
                                 bool has_zp, int group_blocks, int threads,
                                 bool is_zp_float, int stages) {
   int num_bits = b_type.size_bits();
+  (void)has_zp;
   auto kernel = MarlinDefault;
 
 #include "kernel_selector.h"
@@ -181,7 +183,7 @@ MarlinFuncPtr get_marlin_kernel(const vllm::ScalarType a_type,
 exec_config_t determine_exec_config(
     const vllm::ScalarType& a_type, const vllm::ScalarType& b_type,
     const vllm::ScalarType& c_type, const vllm::ScalarType& s_type, int prob_m,
-    int prob_n, int prob_k, int num_experts, int top_k, int thread_m_blocks,
+    int prob_n, int prob_k, int /*num_experts*/, int top_k, int thread_m_blocks,
     bool m_block_size_8, int num_bits, int group_size, bool has_zp,
     bool is_zp_float, int stages, int max_shared_mem, int sms) {
   exec_config_t exec_cfg = exec_config_t{1, thread_config_t{-1, -1, -1}};

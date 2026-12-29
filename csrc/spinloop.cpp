@@ -88,7 +88,9 @@ static PyObject* method_spinloop(PyObject* self, PyObject* args,
   bool error = false;
   bool have_timeout = (timeout > 1e-9);
   unsigned int iteration = 0;
+#if defined(__i386__) || defined(__x86_64__)
   const bool buffer_qualifies = (buffer.len <= state->max_monitor_line_size);
+#endif
 
   while (true) {
     PyObject* res = PyObject_CallNoArgs(callback);
@@ -181,14 +183,20 @@ static PyObject* method_spinloop(PyObject* self, PyObject* args,
 }
 
 static PyMethodDef spinloop_methods[] = {
-    {"spinloop", (PyCFunction)method_spinloop, METH_VARARGS | METH_KEYWORDS,
-     "Wait for store with callback"},
+    {"spinloop", (PyCFunction)(void (*)(void))method_spinloop,
+     METH_VARARGS | METH_KEYWORDS, "Wait for store with callback"},
     {NULL, NULL, 0, NULL}};
 
 static struct PyModuleDef spinloop_module = {
-    PyModuleDef_HEAD_INIT, "spinloop",
-    "Hardware-optimized spinloops for Python", sizeof(spinloop_state_t),
-    spinloop_methods};
+    PyModuleDef_HEAD_INIT,
+    "spinloop",
+    "Hardware-optimized spinloops for Python",
+    sizeof(spinloop_state_t),
+    spinloop_methods,
+    NULL,
+    NULL,
+    NULL,
+    NULL};
 
 PyMODINIT_FUNC PyInit_spinloop(void) {
   PyObject* m = PyModule_Create(&spinloop_module);

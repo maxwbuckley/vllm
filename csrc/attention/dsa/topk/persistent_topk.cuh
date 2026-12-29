@@ -615,8 +615,18 @@ __device__ void radix_topk(const InT* __restrict__ row_input,
 // Persistent kernel — short/medium/large paths with RadixTopK.
 // ============================================================================
 
+// Only SM80/SM90/SM100/SM103 have 2048 threads/SM (2 CTAs of 1024 threads);
+// SM75/SM86/SM87/SM89/SM107/SM11x/SM12x have <= 1536 threads/SM.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || \
+                               __CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+constexpr int kPersistentTopKMinBlocksPerSM = 2;
+#else
+constexpr int kPersistentTopKMinBlocksPerSM = 1;
+#endif
+
 template <int TopK = 2048, uint32_t VEC_SIZE = 1, typename InT = float>
-__global__ void __launch_bounds__(kThreadsPerBlock, 2)
+__global__ void __launch_bounds__(kThreadsPerBlock,
+                                  kPersistentTopKMinBlocksPerSM)
     persistent_topk_kernel(PersistentTopKParams<InT> params) {
   const uint32_t tx = threadIdx.x;
   extern __shared__ uint8_t smem_raw[];

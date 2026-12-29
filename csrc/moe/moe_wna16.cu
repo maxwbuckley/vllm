@@ -299,7 +299,7 @@ torch::stable::Tensor moe_wna16_gemm(
   }
   const int num_token_blocks = (EM + BLOCK_SIZE_M - 1) / BLOCK_SIZE_M;
 
-  const uint32_t* b_qzeros_ptr;
+  const uint32_t* b_qzeros_ptr = nullptr;
   if (b_qzeros.has_value())
     b_qzeros_ptr = (const uint32_t*)b_qzeros.value().const_data_ptr<uint8_t>();
   const float* topk_weights_ptr = nullptr;

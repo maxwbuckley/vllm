@@ -66,7 +66,7 @@ void swap_blocks(torch::stable::Tensor& src, torch::stable::Tensor& dst,
   const int64_t* bm_ptr = block_mapping.const_data_ptr<int64_t>();
   const int64_t bm_stride0 = block_mapping.stride(0);
   const int64_t bm_stride1 = block_mapping.stride(1);
-  for (size_t i = 0; i < num_blocks; i++) {
+  for (int64_t i = 0; i < num_blocks; i++) {
     int64_t src_block_number = bm_ptr[i * bm_stride0];
     int64_t dst_block_number = bm_ptr[i * bm_stride0 + bm_stride1];
     int64_t src_offset = src_block_number * block_size_in_bytes;
@@ -1909,14 +1909,17 @@ void cp_gather_and_upconvert_fp8_kv_cache(
 }
 
 void cp_gather_and_upconvert_nvfp4_kv_cache(
-    torch::stable::Tensor const& src_cache,         // [NUM_BLOCKS, BLOCK_SIZE,
-                                                    // 352]
-    torch::stable::Tensor const& dst,               // [TOT_TOKENS, 576]
-    torch::stable::Tensor const& block_table,       // [BATCH, BLOCK_INDICES]
-    torch::stable::Tensor const& workspace_starts,  // [BATCH]
-    int64_t batch_size, std::optional<torch::stable::Tensor> seq_starts,
+    [[maybe_unused]] torch::stable::Tensor const&
+        src_cache,  // [NUM_BLOCKS, BLOCK_SIZE, 352]
+    [[maybe_unused]] torch::stable::Tensor const& dst,  // [TOT_TOKENS, 576]
+    [[maybe_unused]] torch::stable::Tensor const&
+        block_table,  // [BATCH, BLOCK_INDICES]
+    [[maybe_unused]] torch::stable::Tensor const& workspace_starts,  // [BATCH]
+    [[maybe_unused]] int64_t batch_size,
+    [[maybe_unused]] std::optional<torch::stable::Tensor> seq_starts,
     const std::string& kv_cache_dtype,
-    std::optional<torch::stable::Tensor> scale) {  // [1] k_scale for "nvfp4"
+    [[maybe_unused]] std::optional<torch::stable::Tensor>
+        scale) {  // [1] k_scale for "nvfp4"
   // The kernel lives in nvfp4_ds_mla_cache_kernels.cu, which is only built when
   // the target list contains an SM100 arch.
 #if !defined(USE_ROCM) && defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100

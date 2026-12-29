@@ -79,13 +79,13 @@ struct VisitorRowOrScalarBroadcast {
 
   template <class ProblemShape>
   static constexpr Params
-  to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
+  to_underlying_arguments(ProblemShape const& /*problem_shape*/, Arguments const& args, void* /*workspace*/) {
     return args;
   }
 
   template <class ProblemShape>
   static size_t
-  get_workspace_size(ProblemShape const& problem_shape, Arguments const& args) {
+  get_workspace_size(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return 0;
   }
 
@@ -100,7 +100,7 @@ struct VisitorRowOrScalarBroadcast {
   VisitorRowOrScalarBroadcast() { }
 
   CUTLASS_HOST_DEVICE
-  VisitorRowOrScalarBroadcast(Params const& params, SharedStorage const& shared_storage)
+  VisitorRowOrScalarBroadcast(Params const& params, SharedStorage const& /*shared_storage*/)
     : params_ptr(&params) { }
 
   Params const* params_ptr;
@@ -228,13 +228,13 @@ struct VisitorRowOrZeroBroadcast {
 
   template <class ProblemShape>
   static constexpr Params
-  to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
+  to_underlying_arguments(ProblemShape const& /*problem_shape*/, Arguments const& args, void* /*workspace*/) {
     return args;
   }
 
   template <class ProblemShape>
   static size_t
-  get_workspace_size(ProblemShape const& problem_shape, Arguments const& args) {
+  get_workspace_size(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return 0;
   }
 
@@ -249,7 +249,7 @@ struct VisitorRowOrZeroBroadcast {
   VisitorRowOrZeroBroadcast() { }
 
   CUTLASS_HOST_DEVICE
-  VisitorRowOrZeroBroadcast(Params const& params, SharedStorage const& shared_storage)
+  VisitorRowOrZeroBroadcast(Params const& params, SharedStorage const& /*shared_storage*/)
     : params_ptr(&params) { }
 
   Params const* params_ptr;
@@ -380,13 +380,13 @@ struct VisitorColOrScalarBroadcast {
 
   template <class ProblemShape>
   static constexpr Params
-  to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
+  to_underlying_arguments(ProblemShape const& /*problem_shape*/, Arguments const& args, void* /*workspace*/) {
     return args;
   }
 
   template <class ProblemShape>
   static size_t
-  get_workspace_size(ProblemShape const& problem_shape, Arguments const& args) {
+  get_workspace_size(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return 0;
   }
 
@@ -396,7 +396,7 @@ struct VisitorColOrScalarBroadcast {
   VisitorColOrScalarBroadcast() { }
 
   CUTLASS_HOST_DEVICE
-  VisitorColOrScalarBroadcast(Params const& params, SharedStorage const& shared_storage)
+  VisitorColOrScalarBroadcast(Params const& params, SharedStorage const& /*shared_storage*/)
     : params_ptr(&params) { }
 
   Params const* params_ptr;

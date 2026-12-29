@@ -165,7 +165,7 @@ struct W4A8GemmKernel {
       torch::stable::Tensor const& group_scales,  // already packed
       int64_t group_size, torch::stable::Tensor const& channel_scales,
       torch::stable::Tensor const& token_scales,
-      std::optional<torch::headeronly::ScalarType> const& maybe_out_type) {
+      std::optional<torch::headeronly::ScalarType> const& /*maybe_out_type*/) {
     // TODO: param validation
     int m = A.size(0);
     int k = A.size(1);

@@ -330,7 +330,7 @@ PyObject* create_tuple_from_c_mixed(unsigned long long a, unsigned long long b,
 
   // PyObject* list = PyList_New(vec.size());
   PyObject* list = PyList_New(num_chunks);
-  for (auto i = 0; i < num_chunks; ++i) {
+  for (size_t i = 0; i < num_chunks; ++i) {
     PyObject* addr_size_pair = PyTuple_New(2);
     PyObject* addr = PyLong_FromUnsignedLongLong((unsigned long long)(vec[i]));
     PyObject* size =
@@ -352,7 +352,7 @@ PyObject* create_tuple_from_c_mixed(unsigned long long a, unsigned long long b,
 // Our exported C functions that call Python:
 
 // use CUstream instead of cudaStream_t, to avoid including cuda_runtime_api.h
-void* my_malloc(ssize_t size, int device, CUstream stream) {
+void* my_malloc(ssize_t size, int device, CUstream /*stream*/) {
   ensure_context(device);
 
   // first allocation, align the size, and reserve an address, and also allocate
@@ -484,7 +484,7 @@ void* my_malloc(ssize_t size, int device, CUstream stream) {
 }
 
 // use CUstream instead of cudaStream_t, to avoid including cuda_runtime_api.h
-void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
+void my_free(void* ptr, ssize_t size, int device, CUstream /*stream*/) {
   // get memory handle from the pointer
   if (!g_python_free_callback) {
     std::cerr << "ERROR: g_python_free_callback not set.\n";
@@ -607,7 +607,7 @@ void my_free(void* ptr, ssize_t size, int device, CUstream stream) {
 // Python extension boilerplate:
 
 // Python-exposed function: init_module(python_malloc, python_free)
-static PyObject* py_init_module(PyObject* self, PyObject* args) {
+static PyObject* py_init_module(PyObject* /*self*/, PyObject* args) {
   PyObject* malloc_callback = nullptr;
   PyObject* free_callback = nullptr;
 
@@ -629,7 +629,7 @@ static PyObject* py_init_module(PyObject* self, PyObject* args) {
   Py_RETURN_NONE;
 }
 
-static PyObject* python_unmap_and_release(PyObject* self, PyObject* args) {
+static PyObject* python_unmap_and_release(PyObject* /*self*/, PyObject* args) {
   if (!args || !PyTuple_Check(args) || PyTuple_Size(args) != 4) {
     PyErr_SetString(PyExc_TypeError, "Expected a tuple of size 4");
     return nullptr;
@@ -751,7 +751,7 @@ static PyObject* python_unmap_and_release(PyObject* self, PyObject* args) {
   Py_RETURN_NONE;
 }
 
-static PyObject* python_create_and_map(PyObject* self, PyObject* args) {
+static PyObject* python_create_and_map(PyObject* /*self*/, PyObject* args) {
   if (!args || !PyTuple_Check(args) || PyTuple_Size(args) != 4) {
     PyErr_SetString(PyExc_TypeError, "Expected a tuple of size 4");
     return nullptr;
@@ -830,8 +830,15 @@ static PyMethodDef module_methods[] = {
 };
 
 static struct PyModuleDef cumem_allocator_module = {
-    PyModuleDef_HEAD_INIT, "cumem_allocator",
-    "cumem-based allocator for CUDAPluggableAllocator", -1, module_methods};
+    PyModuleDef_HEAD_INIT,
+    "cumem_allocator",
+    "cumem-based allocator for CUDAPluggableAllocator",
+    -1,
+    module_methods,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr};
 
 PyMODINIT_FUNC PyInit_cumem_allocator(void) {
   // Initialize the module

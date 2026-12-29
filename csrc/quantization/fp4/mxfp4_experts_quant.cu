@@ -282,7 +282,8 @@ void mxfp4_quant_impl(void* output, void* output_scale, void* input,
       vllm_runtime_blocks_per_sm(static_cast<int>(block.x));
   dim3 grid(std::min(static_cast<int>((totalWorkSize + block.x - 1) / block.x),
                      multiProcessorCount * numBlocksPerSM));
-  while (grid.x <= multiProcessorCount && block.x > 64) {
+  while (grid.x <= static_cast<unsigned int>(multiProcessorCount) &&
+         block.x > 64) {
     grid.x *= 2;
     block.x = (block.x + 1) / 2;
   }
@@ -406,7 +407,8 @@ static void validate_mxfp4_experts_quant_inputs(
 
 #endif  // VLLM_MXFP4_EXPERTS_QUANT_SUPPORTED
 
-static bool mxfp4_experts_quant_sm_supported(int64_t cuda_device_capability) {
+static bool mxfp4_experts_quant_sm_supported(
+    [[maybe_unused]] int64_t cuda_device_capability) {
 #if VLLM_MXFP4_EXPERTS_QUANT_SUPPORTED
   return cuda_device_capability >= 100 && cuda_device_capability < 120;
 #else
@@ -415,12 +417,15 @@ static bool mxfp4_experts_quant_sm_supported(int64_t cuda_device_capability) {
 }
 
 void mxfp4_experts_quant(
-    torch::stable::Tensor& output, torch::stable::Tensor& output_scale,
-    torch::stable::Tensor const& input,
-    torch::stable::Tensor const& input_offset_by_experts,
-    torch::stable::Tensor const& output_scale_offset_by_experts,
-    int64_t n_experts,
-    std::optional<torch::stable::Tensor> const& sorted_expert_ids) {
+    [[maybe_unused]] torch::stable::Tensor& output,
+    [[maybe_unused]] torch::stable::Tensor& output_scale,
+    [[maybe_unused]] torch::stable::Tensor const& input,
+    [[maybe_unused]] torch::stable::Tensor const& input_offset_by_experts,
+    [[maybe_unused]] torch::stable::Tensor const&
+        output_scale_offset_by_experts,
+    [[maybe_unused]] int64_t n_experts,
+    [[maybe_unused]] std::optional<torch::stable::Tensor> const&
+        sorted_expert_ids) {
 #if VLLM_MXFP4_EXPERTS_QUANT_SUPPORTED
   int32_t sm = get_sm_version_num();
   STD_TORCH_CHECK(mxfp4_experts_quant_sm_supported(sm),
@@ -457,12 +462,15 @@ void mxfp4_experts_quant(
 }
 
 void silu_and_mul_mxfp4_experts_quant(
-    torch::stable::Tensor& output, torch::stable::Tensor& output_scale,
-    torch::stable::Tensor const& input,
-    torch::stable::Tensor const& input_offset_by_experts,
-    torch::stable::Tensor const& output_scale_offset_by_experts,
-    int64_t n_experts,
-    std::optional<torch::stable::Tensor> const& sorted_expert_ids) {
+    [[maybe_unused]] torch::stable::Tensor& output,
+    [[maybe_unused]] torch::stable::Tensor& output_scale,
+    [[maybe_unused]] torch::stable::Tensor const& input,
+    [[maybe_unused]] torch::stable::Tensor const& input_offset_by_experts,
+    [[maybe_unused]] torch::stable::Tensor const&
+        output_scale_offset_by_experts,
+    [[maybe_unused]] int64_t n_experts,
+    [[maybe_unused]] std::optional<torch::stable::Tensor> const&
+        sorted_expert_ids) {
 #if VLLM_MXFP4_EXPERTS_QUANT_SUPPORTED
   int32_t sm = get_sm_version_num();
   STD_TORCH_CHECK(mxfp4_experts_quant_sm_supported(sm),

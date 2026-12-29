@@ -56,8 +56,9 @@ bool _is_weak_contiguous(torch::stable::Tensor& t) {
   }
   int64_t storage_nbytes = 0;
   TORCH_ERROR_CODE_CHECK(aoti_torch_get_storage_size(t.get(), &storage_nbytes));
-  return storage_nbytes - t.storage_offset() * t.element_size() ==
-         static_cast<int64_t>(t.numel() * t.element_size());
+  const int64_t elem_size = static_cast<int64_t>(t.element_size());
+  return storage_nbytes - t.storage_offset() * elem_size ==
+         t.numel() * elem_size;
 }
 
 /**
@@ -82,7 +83,8 @@ void all_reduce(fptr_t _fa, torch::stable::Tensor& inp,
   auto input_size = inp.numel() * inp.element_size();
   auto reg_buffer = reinterpret_cast<void*>(_reg_buffer);
   if (reg_buffer) {
-    STD_TORCH_CHECK((input_size) <= (reg_buffer_sz_bytes));
+    STD_TORCH_CHECK(reg_buffer_sz_bytes >= 0 &&
+                    input_size <= static_cast<size_t>(reg_buffer_sz_bytes));
     STD_CUDA_CHECK(cudaMemcpyAsync(reg_buffer, inp.const_data_ptr(), input_size,
                                    cudaMemcpyDeviceToDevice, stream));
   } else {
@@ -125,7 +127,7 @@ void register_buffer(fptr_t _fa, const std::vector<fptr_t>& fake_ipc_ptrs) {
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   STD_TORCH_CHECK(fake_ipc_ptrs.size() == fa->world_size_);
   void* ipc_ptrs[vllm::kMaxCustomCollectiveRanks];
-  for (int i = 0; i < fake_ipc_ptrs.size(); i++) {
+  for (size_t i = 0; i < fake_ipc_ptrs.size(); i++) {
     ipc_ptrs[i] = reinterpret_cast<void*>(fake_ipc_ptrs[i]);
   }
   fa->register_buffer(ipc_ptrs);
@@ -147,7 +149,7 @@ void register_graph_buffers(fptr_t _fa,
   auto fa = reinterpret_cast<vllm::CustomAllreduce*>(_fa);
   std::vector<std::string> bytes;
   bytes.reserve(handles.size());
-  for (int i = 0; i < handles.size(); i++) {
+  for (size_t i = 0; i < handles.size(); i++) {
     bytes.emplace_back(handles[i].begin(), handles[i].end());
   }
   bytes.reserve(handles.size());

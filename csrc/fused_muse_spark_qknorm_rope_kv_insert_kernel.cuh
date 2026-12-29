@@ -240,11 +240,18 @@ __device__ __forceinline__ void storeCache(cache_t* __restrict__ dst,
 // the slot division, the position load and the cos/sin load are paid once per
 // chunk. `slots_per_token % HEADS_PER_GROUP == 0` keeps a chunk inside one
 // token. `rope_t` is the cos/sin cache dtype, independent of the qkv dtype.
+// SM75 and SM107 have 1024 threads/SM; the other targets have at least 1536.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 750 || __CUDA_ARCH__ == 1070)
+constexpr int kMuseSparkMinBlocksPerSM = 4;
+#else
+constexpr int kMuseSparkMinBlocksPerSM = 6;
+#endif
+
 template <typename scalar_t, typename cache_t, Fp8KVCacheDataType kv_dt,
           typename rope_t, int HEAD_DIM, int HEADS_PER_GROUP, bool kDoRope,
           bool kInsertKV>
 __global__
-__launch_bounds__(256, 6) void fusedMuseSparkQKNormRopeKVInsertKernel(
+__launch_bounds__(256, kMuseSparkMinBlocksPerSM) void fusedMuseSparkQKNormRopeKVInsertKernel(
     scalar_t* __restrict__ qkv,                // [N, qkv_stride] in/out
     rope_t const* __restrict__ cos_sin_cache,  // [max_pos, rotary_dim]
     int64_t const* __restrict__ positions,     // [N] i64

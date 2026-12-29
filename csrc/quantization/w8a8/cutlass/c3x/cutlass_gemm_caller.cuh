@@ -76,7 +76,6 @@ void cutlass_gemm_caller(torch::stable::Tensor& out,
   using StrideB = typename Gemm::GemmKernel::StrideB;
   using StrideC = typename Gemm::GemmKernel::StrideC;
   using StrideD = StrideC;
-  using StrideAux = StrideC;
 
   typename GemmKernel::ProblemShape prob_shape = get_problem_shape(a, b);
   auto [M, N, K, L] = prob_shape;
@@ -89,7 +88,6 @@ void cutlass_gemm_caller(torch::stable::Tensor& out,
       cutlass::make_cute_packed_stride(StrideC{}, cute::make_shape(M, N, L));
   StrideD d_stride =
       cutlass::make_cute_packed_stride(StrideD{}, cute::make_shape(M, N, L));
-  StrideAux aux_stride = d_stride;
 
   auto a_ptr = static_cast<ElementAB*>(a.data_ptr());
   auto b_ptr = static_cast<ElementAB*>(b.data_ptr());

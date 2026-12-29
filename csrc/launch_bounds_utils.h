@@ -13,8 +13,8 @@
 #ifndef VLLM_MAX_THREADS_PER_SM
   #ifdef __CUDA_ARCH__
 
-    /* 1024 thr/SM: Turing (sm_75) */
-    #if (__CUDA_ARCH__ == 750)
+    /* 1024 thr/SM: Turing (sm_75), Rubin (sm_107) */
+    #if (__CUDA_ARCH__ == 750) || (__CUDA_ARCH__ == 1070)
       #define VLLM_MAX_THREADS_PER_SM 1024
 
     /* 1536 thr/SM: Ampere GA10x (sm_86/87), Ada (sm_89),

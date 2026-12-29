@@ -72,11 +72,12 @@ static bool nvfp4_quant_sm_supported() {
 }
 #endif
 
-void scaled_fp4_quant_out(torch::stable::Tensor const& input,
-                          torch::stable::Tensor const& input_sf,
-                          bool is_sf_swizzled_layout,
-                          torch::stable::Tensor& output,
-                          torch::stable::Tensor& output_sf) {
+void scaled_fp4_quant_out(
+    [[maybe_unused]] torch::stable::Tensor const& input,
+    [[maybe_unused]] torch::stable::Tensor const& input_sf,
+    [[maybe_unused]] bool is_sf_swizzled_layout,
+    [[maybe_unused]] torch::stable::Tensor& output,
+    [[maybe_unused]] torch::stable::Tensor& output_sf) {
 #if (defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100) || \
     (defined(ENABLE_NVFP4_SM120) && ENABLE_NVFP4_SM120)
   STD_TORCH_CHECK(nvfp4_quant_sm_supported(),
@@ -118,11 +119,13 @@ std::tuple<torch::stable::Tensor, torch::stable::Tensor> scaled_fp4_quant_func(
 }
 
 void scaled_fp4_experts_quant(
-    torch::stable::Tensor& output, torch::stable::Tensor& output_scale,
-    torch::stable::Tensor const& input,
-    torch::stable::Tensor const& input_global_scale,
-    torch::stable::Tensor const& input_offset_by_experts,
-    torch::stable::Tensor const& output_scale_offset_by_experts) {
+    [[maybe_unused]] torch::stable::Tensor& output,
+    [[maybe_unused]] torch::stable::Tensor& output_scale,
+    [[maybe_unused]] torch::stable::Tensor const& input,
+    [[maybe_unused]] torch::stable::Tensor const& input_global_scale,
+    [[maybe_unused]] torch::stable::Tensor const& input_offset_by_experts,
+    [[maybe_unused]] torch::stable::Tensor const&
+        output_scale_offset_by_experts) {
 #if (defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100) || \
     (defined(ENABLE_NVFP4_SM120) && ENABLE_NVFP4_SM120)
   STD_TORCH_CHECK(nvfp4_quant_sm_supported(),
@@ -137,10 +140,11 @@ void scaled_fp4_experts_quant(
       false, "No compiled nvfp4 experts quantization kernel");
 }
 
-void silu_and_mul_nvfp4_quant(torch::stable::Tensor& output,
-                              torch::stable::Tensor& output_sf,
-                              torch::stable::Tensor& input,
-                              torch::stable::Tensor& input_sf) {
+void silu_and_mul_nvfp4_quant(
+    [[maybe_unused]] torch::stable::Tensor& output,
+    [[maybe_unused]] torch::stable::Tensor& output_sf,
+    [[maybe_unused]] torch::stable::Tensor& input,
+    [[maybe_unused]] torch::stable::Tensor& input_sf) {
 #if (defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100) || \
     (defined(ENABLE_NVFP4_SM120) && ENABLE_NVFP4_SM120)
   STD_TORCH_CHECK(nvfp4_quant_sm_supported(),
@@ -154,11 +158,13 @@ void silu_and_mul_nvfp4_quant(torch::stable::Tensor& output,
 }
 
 void silu_and_mul_scaled_fp4_experts_quant(
-    torch::stable::Tensor& output, torch::stable::Tensor& output_scale,
-    torch::stable::Tensor const& input,
-    torch::stable::Tensor const& input_global_scale,
-    torch::stable::Tensor const& input_offset_by_experts,
-    torch::stable::Tensor const& output_scale_offset_by_experts) {
+    [[maybe_unused]] torch::stable::Tensor& output,
+    [[maybe_unused]] torch::stable::Tensor& output_scale,
+    [[maybe_unused]] torch::stable::Tensor const& input,
+    [[maybe_unused]] torch::stable::Tensor const& input_global_scale,
+    [[maybe_unused]] torch::stable::Tensor const& input_offset_by_experts,
+    [[maybe_unused]] torch::stable::Tensor const&
+        output_scale_offset_by_experts) {
 #if (defined(ENABLE_NVFP4_SM100) && ENABLE_NVFP4_SM100) || \
     (defined(ENABLE_NVFP4_SM120) && ENABLE_NVFP4_SM120)
   STD_TORCH_CHECK(nvfp4_quant_sm_supported(),

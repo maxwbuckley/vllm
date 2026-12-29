@@ -360,10 +360,12 @@ __device__ void blockPost(float (&vals)[K], float* scratch, uint64_t* bar) {
   int const lane = threadIdx.x % 32, warp = threadIdx.x / 32;
   halve<K / 2, 16>(vals);
   constexpr int kPerLane = K >= 32 ? K / 32 : 1;
-  if (K >= 32 || lane % (32 / K) == 0) {
-    int const index = K >= 32 ? lane * kPerLane : lane / (32 / K);
+  if constexpr (K >= 32) {
+    int const index = lane * kPerLane;
 #pragma unroll
     for (int i = 0; i < kPerLane; ++i) scratch[warp * K + index + i] = vals[i];
+  } else if (lane % (32 / K) == 0) {
+    scratch[warp * K + lane / (32 / K)] = vals[0];
   }
   __syncwarp();
   if (lane == 0) barrierArrive(bar);

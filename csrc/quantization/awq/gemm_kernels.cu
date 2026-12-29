@@ -407,7 +407,7 @@ __global__ void __launch_bounds__(64)
 torch::stable::Tensor awq_dequantize(torch::stable::Tensor _kernel,
                                      torch::stable::Tensor _scaling_factors,
                                      torch::stable::Tensor _zeros,
-                                     int64_t split_k_iters, int64_t thx,
+                                     int64_t /*split_k_iters*/, int64_t thx,
                                      int64_t thy) {
   int in_c = _kernel.size(0);
   int qout_c = _kernel.size(1);

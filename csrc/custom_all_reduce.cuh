@@ -155,7 +155,7 @@ class CustomAllreduce {
     auto handle_sz = sizeof(cudaIpcMemHandle_t);
     std::string handles(handle_sz * num_buffers, static_cast<char>(0));
     std::vector<int64_t> offsets(num_buffers);
-    for (int i = 0; i < num_buffers; i++) {
+    for (size_t i = 0; i < num_buffers; i++) {
       auto ptr = graph_unreg_buffers_[i];
       void* base_ptr;
       // note: must share the base address of each allocation, or we get wrong
@@ -205,7 +205,7 @@ class CustomAllreduce {
     auto num_buffers = graph_unreg_buffers_.size();
     check_rank_data_capacity(num_buffers);
     std::vector<RankData> rank_data(num_buffers);
-    for (int i = 0; i < num_buffers; i++) {
+    for (size_t i = 0; i < num_buffers; i++) {
       auto self_ptr = graph_unreg_buffers_[i];
       auto& rd = rank_data[i];
       for (int j = 0; j < world_size_; j++) {

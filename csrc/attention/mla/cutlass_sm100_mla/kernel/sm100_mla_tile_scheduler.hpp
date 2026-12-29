@@ -58,7 +58,7 @@ struct Sm100MlaIndividualTileScheduler {
 
   template<class ProblemShape, class ClusterShape>
   static Params to_underlying_arguments(
-      ProblemShape const& problem_shape, KernelHardwareInfo hw_info,
+      ProblemShape const& problem_shape, KernelHardwareInfo /*hw_info*/,
       ClusterShape const& cluster_shape, int const& split_kv) {
     using namespace cute;
     dim3 grid(get<0>(cluster_shape), get<3>(problem_shape) /* Batch */, split_kv /*Maximum Split KV*/);

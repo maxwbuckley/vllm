@@ -313,11 +313,12 @@ function (define_extension_target MOD_NAME)
     # Make this target dependent on the hipify preprocessor step.
     add_dependencies(${MOD_NAME} hipify_all)
     # Make sure we include the hipified versions of the headers, and avoid conflicts with the ones in the original source folder
-    target_include_directories(${MOD_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/csrc
-      ${ARG_INCLUDE_DIRECTORIES})
+    target_include_directories(${MOD_NAME} PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/csrc)
   else()
-    target_include_directories(${MOD_NAME} PRIVATE csrc
-      ${ARG_INCLUDE_DIRECTORIES})
+    target_include_directories(${MOD_NAME} PRIVATE csrc)
+  endif()
+  if (ARG_INCLUDE_DIRECTORIES)
+    target_include_directories(${MOD_NAME} SYSTEM PRIVATE ${ARG_INCLUDE_DIRECTORIES})
   endif()
 
   if (ARG_ARCHITECTURES)
@@ -342,4 +343,31 @@ function (define_extension_target MOD_NAME)
   endif()
 
   install(TARGETS ${MOD_NAME} LIBRARY DESTINATION ${ARG_DESTINATION} COMPONENT ${MOD_NAME})
+endfunction()
+
+function(vllm_enable_warnings TARGET)
+  if(VLLM_GPU_LANG STREQUAL "HIP")
+    return()
+  endif()
+  if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(_cxx_warn_flags -Wall -Wextra)
+    if(VLLM_WARNINGS_AS_ERRORS)
+      list(APPEND _cxx_warn_flags -Werror)
+    endif()
+    target_compile_options(${TARGET} PRIVATE
+      "$<$<COMPILE_LANGUAGE:CXX>:${_cxx_warn_flags}>")
+    if(VLLM_GPU_LANG STREQUAL "CUDA")
+      set(_cuda_warn_flags
+        -Xcompiler=-Wall
+        -Xcompiler=-Wextra
+        --display-error-number)
+      if(VLLM_WARNINGS_AS_ERRORS)
+        list(APPEND _cuda_warn_flags
+          -Xcompiler=-Werror
+          --Werror=all-warnings)
+      endif()
+      target_compile_options(${TARGET} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CUDA>:${_cuda_warn_flags}>")
+    endif()
+  endif()
 endfunction()

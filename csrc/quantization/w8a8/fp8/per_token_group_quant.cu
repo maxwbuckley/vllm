@@ -897,8 +897,8 @@ void per_token_group_quant_fp8(const torch::stable::Tensor& input,
                                torch::stable::Tensor& output_s,
                                int64_t group_size, double eps, double fp8_min,
                                double fp8_max, bool scale_ue8m0,
-                               bool dummy_is_scale_transposed = false,
-                               bool dummy_is_tma_aligned = false) {
+                               bool /*dummy_is_scale_transposed*/ = false,
+                               bool /*dummy_is_tma_aligned*/ = false) {
   per_token_group_quant_8bit(input, output_q, output_s, group_size, eps,
                              fp8_min, fp8_max, scale_ue8m0);
 }

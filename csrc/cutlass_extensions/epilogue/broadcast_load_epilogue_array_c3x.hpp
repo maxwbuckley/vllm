@@ -92,26 +92,26 @@ struct Sm90RowOrScalarBroadcastArray {
 
   template <class ProblemShape>
   static constexpr Params
-  to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
+  to_underlying_arguments(ProblemShape const& /*problem_shape*/, Arguments const& args, void* /*workspace*/) {
     return args;
   }
 
   template <class ProblemShape>
   static bool
-  can_implement(ProblemShape const& problem_shape, Arguments const& args) {
+  can_implement(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return true;
   }
 
   template <class ProblemShape>
   static size_t
-  get_workspace_size(ProblemShape const& problem_shape, Arguments const& args) {
+  get_workspace_size(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return 0;
   }
 
   template <class ProblemShape>
   static cutlass::Status
-  initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,
-    CudaHostAdapter* cuda_adapter = nullptr) {
+  initialize_workspace(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/, void* /*workspace*/, cudaStream_t /*stream*/,
+    CudaHostAdapter* /*cuda_adapter*/ = nullptr) {
     return cutlass::Status::kSuccess;
   }
 
@@ -309,26 +309,26 @@ struct Sm90ColOrScalarBroadcastArray {
 
   template <class ProblemShape>
   static constexpr Params
-  to_underlying_arguments(ProblemShape const& problem_shape, Arguments const& args, void* workspace) {
+  to_underlying_arguments(ProblemShape const& /*problem_shape*/, Arguments const& args, void* /*workspace*/) {
     return args;
   }
 
   template <class ProblemShape>
   static bool
-  can_implement(ProblemShape const& problem_shape, Arguments const& args) {
+  can_implement(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return true;
   }
 
   template <class ProblemShape>
   static size_t
-  get_workspace_size(ProblemShape const& problem_shape, Arguments const& args) {
+  get_workspace_size(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/) {
     return 0;
   }
 
   template <class ProblemShape>
   static cutlass::Status
-  initialize_workspace(ProblemShape const& problem_shape, Arguments const& args, void* workspace, cudaStream_t stream,
-    CudaHostAdapter* cuda_adapter = nullptr) {
+  initialize_workspace(ProblemShape const& /*problem_shape*/, Arguments const& /*args*/, void* /*workspace*/, cudaStream_t /*stream*/,
+    CudaHostAdapter* /*cuda_adapter*/ = nullptr) {
     return cutlass::Status::kSuccess;
   }
 
@@ -351,14 +351,14 @@ struct Sm90ColOrScalarBroadcastArray {
   Sm90ColOrScalarBroadcastArray() { }
 
   CUTLASS_HOST_DEVICE
-  Sm90ColOrScalarBroadcastArray(Params const& params, SharedStorage const& shared_storage)
+  Sm90ColOrScalarBroadcastArray(Params const& params, SharedStorage const& /*shared_storage*/)
       : params(params) { }
 
   Params params;
 
   template <class... Args>
   CUTLASS_DEVICE auto
-  get_producer_load_callbacks(ProducerLoadArgs<Args...> const& args) {
+  get_producer_load_callbacks(ProducerLoadArgs<Args...> const& /*args*/) {
     return EmptyProducerLoadCallbacks{};
   }
 
