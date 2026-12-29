@@ -326,9 +326,14 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
     assert method_rocm.per_token_activation is True
 
     # 3. Direct reload mode resolves matching None activation on CUDA SM110
+    # and constructs ModelOptNvFp4FusedMoE with W4A16_NVFP4 (use_a16=True)
     from vllm.config.quantization import _ONLINE_SHORTHANDS
     from vllm.model_executor.layers.fused_moe import RoutedExperts
-    from vllm.model_executor.layers.quantization.online import base as obase
+    from vllm.model_executor.layers.quantization import modelopt
+    from vllm.model_executor.layers.quantization.online import (
+        base as obase,
+        loading as oloading,
+    )
 
     monkeypatch.setattr(
         onvfp4,
@@ -342,6 +347,31 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
     assert qcls is onvfp4.Nvfp4OnlineMoEMethod
     assert qspec.activation is None
     assert obase._default_activation_quant_key(qcls) is None
+
+    direct_seen = []
+
+    def fake_modelopt_select(config, weight_key, activation_key):
+        direct_seen.append(activation_key)
+        return NvFp4MoeBackend.MARLIN, object
+
+    monkeypatch.setattr(modelopt, "select_nvfp4_moe_backend", fake_modelopt_select)
+    monkeypatch.setattr(
+        modelopt, "is_global_sf_supported_for_nvfp4_backend", lambda b: False
+    )
+    monkeypatch.setattr(
+        modelopt.FusedMoEMethodBase,
+        "__init__",
+        lambda self, moe: setattr(self, "moe", moe),
+    )
+    fake_layer = RoutedExperts.__new__(RoutedExperts)
+    fake_layer.moe_config = SimpleNamespace()
+    direct_method = oloading.checkpoint_method(
+        fake_layer, qspec, obase._default_activation_quant_key(qcls)
+    )
+    assert direct_method is not None
+    assert direct_method.use_a16 is True
+    assert direct_method.quant_config.quant_method == "W4A16_NVFP4"
+    assert direct_seen == [None]
 
     # 4. Non-SM100/SM110 CUDA (e.g. SM121 / SM90) -> still rejected
     monkeypatch.setattr(
