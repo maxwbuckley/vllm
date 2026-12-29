@@ -167,6 +167,18 @@ def _make_draft_vllm_config(
         )
         if whole_mtp_excluded and not has_serialized_mtp:
             base_args = deepcopy(_ONLINE_SHORTHANDS[speculative_config.quantization])
+            # On Thor SM110, `nvfp4_per_token` only sets `moe` in the shorthand;
+            # also quantize the MTP drafter's dense linears (fc_embedding,
+            # fc_hidden, self_attn, shared_expert) with weight-only NVFP4
+            # (Marlin W4A16) so every draft step saves ~90 MB of DRAM traffic
+            # without affecting target model quality.
+            if (
+                speculative_config.quantization == "nvfp4_per_token"
+                and base_args.linear is None
+            ):
+                base_args.linear = deepcopy(
+                    _ONLINE_SHORTHANDS["nvfp4_weight_only"].linear
+                )
             base_args.ignore = list(base_args.ignore) + [
                 "*hyper_connection*",
                 "*mlp.gate",

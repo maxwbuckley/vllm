@@ -278,21 +278,62 @@ def lm_head_padding_size(tp_size: int) -> int:
     return lcm(DEFAULT_VOCAB_PADDING_SIZE, 16 * tp_size)
 
 
+def _dequantize_fp8_per_channel_lm_head(
+    lm_head: ParallelLMHead,
+) -> tuple[torch.Tensor, torch.dtype] | None:
+    """Dequantize an online FP8 per-channel lm_head on SM110 for draft copy."""
+    from vllm.platforms import current_platform
+
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(110)
+        and getattr(lm_head, "bias", None) is None
+        and lm_head.weight.dtype == torch.float8_e4m3fn
+        and hasattr(lm_head, "weight_scale")
+    ):
+        return None
+    dtype = getattr(lm_head, "params_dtype", torch.bfloat16)
+    if dtype not in (torch.float16, torch.bfloat16):
+        return None
+    w_fp8 = lm_head.weight.data
+    n_part = lm_head.num_embeddings_per_partition
+    if w_fp8.shape == (lm_head.embedding_dim, n_part):
+        w_fp8 = w_fp8.t()
+    if w_fp8.shape != (n_part, lm_head.embedding_dim):
+        return None
+    scale = lm_head.weight_scale.data.reshape(-1, 1)
+    if scale.shape[0] != n_part:
+        return None
+    src = torch.empty(w_fp8.shape, dtype=dtype, device=w_fp8.device)
+    chunk = 32768
+    for start in range(0, n_part, chunk):
+        end = min(start + chunk, n_part)
+        src[start:end] = (
+            w_fp8[start:end].float() * scale[start:end].float()
+        ).to(dtype)
+    return src, dtype
+
+
 def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> ParallelLMHead:
-    if (
-        not isinstance(
+    dequant = _dequantize_fp8_per_channel_lm_head(lm_head)
+    if dequant is not None:
+        src_weight, dtype = dequant
+    elif (
+        isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
         )
-        or getattr(lm_head, "bias", None) is not None
-        or lm_head.weight.dtype not in (torch.float16, torch.bfloat16)
+        and getattr(lm_head, "bias", None) is None
+        and lm_head.weight.dtype in (torch.float16, torch.bfloat16)
     ):
+        src_weight = lm_head.weight.data
+        dtype = lm_head.weight.dtype
+    else:
         raise ValueError(
             "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
             "without bias."
         )
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
-    dtype = lm_head.weight.dtype
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
             lm_head.num_embeddings,
@@ -306,12 +347,13 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
         )
     # Never loaded: the weight reads the source storage, never a copy of it.
     head.weight = ModelWeightParameter(
-        data=lm_head.weight.data,
+        data=src_weight,
         input_dim=1,
         output_dim=0,
         weight_loader=_quantized_at_load,
     )
     head.quant_method.process_weights_after_loading(head)
+    del src_weight
     # The copy is never loaded. The online loader wrapper captures the layer,
     # so keeping it would leave each copy to the cycle collector.
     for param in head.parameters(recurse=False):
