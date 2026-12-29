@@ -485,6 +485,8 @@ function(generate_cuda_sources NAME SCRIPT)
   file(MD5 "${SCRIPT}" _hash)
   set(_key "${_hash};${gen_ARGS}")
   if(gen_STAMP_FILE)
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+      "${gen_STAMP_FILE}")
     if(EXISTS "${gen_STAMP_FILE}")
       file(READ "${gen_STAMP_FILE}" _prev_key)
       string(STRIP "${_prev_key}" _prev_key)

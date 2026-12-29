@@ -370,4 +370,3 @@ void invokeFp32RouterGemm(float* output, InputT const* mat_a,
   INSTANTIATE(T, 46, E, H)         \
   INSTANTIATE(T, 47, E, H)         \
   INSTANTIATE(T, 48, E, H)
-

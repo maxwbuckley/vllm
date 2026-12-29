@@ -31,6 +31,14 @@ MARLIN_MAX_BLOCKS_PER_SM = 4
 
 MARLIN_SUPPORTED_GROUP_SIZES = [-1, 32, 64, 128]
 
+
+def is_marlin_compiled() -> bool:
+    try:
+        return torch._C._dispatch_has_kernel_for_dispatch_key("_C::marlin_gemm", "CUDA")
+    except RuntimeError:
+        return False
+
+
 # In case there is a performance issue with Marlin, the variable below can be
 # changed to False, which allows Marlin to perform global reductions in fp16
 # precision (instead of fp32), and therefore, save on some memory movements.

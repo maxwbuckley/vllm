@@ -75,17 +75,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" AND NOT _VLLM_FA3_ARCHS)
   cmake_policy(POP)
 
   set(_VLLM_FA_WRAPPER_DIR "${CMAKE_BINARY_DIR}/vllm-flash-attn-src-nofa3")
+  file(REMOVE_RECURSE "${_VLLM_FA_WRAPPER_DIR}")
   file(MAKE_DIRECTORY "${_VLLM_FA_WRAPPER_DIR}")
   file(GLOB _VLLM_FA_ENTRIES RELATIVE "${vllm-flash-attn_SOURCE_DIR}"
     "${vllm-flash-attn_SOURCE_DIR}/*")
   foreach(_entry IN LISTS _VLLM_FA_ENTRIES)
     if(NOT _entry STREQUAL "CMakeLists.txt" AND NOT _entry STREQUAL ".git")
-      if(NOT EXISTS "${_VLLM_FA_WRAPPER_DIR}/${_entry}")
-        file(CREATE_LINK
-          "${vllm-flash-attn_SOURCE_DIR}/${_entry}"
-          "${_VLLM_FA_WRAPPER_DIR}/${_entry}"
-          SYMBOLIC)
-      endif()
+      file(CREATE_LINK
+        "${vllm-flash-attn_SOURCE_DIR}/${_entry}"
+        "${_VLLM_FA_WRAPPER_DIR}/${_entry}"
+        SYMBOLIC)
     endif()
   endforeach()
   file(READ "${vllm-flash-attn_SOURCE_DIR}/CMakeLists.txt" _VLLM_FA_CMAKE)

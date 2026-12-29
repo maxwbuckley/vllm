@@ -8,6 +8,7 @@ from vllm import _custom_ops as ops
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     MARLIN_SUPPORTED_GROUP_SIZES,
     apply_gptq_marlin_linear,
+    is_marlin_compiled,
     marlin_make_empty,
     marlin_pad_dim,
     marlin_pad_qweight,
@@ -39,9 +40,7 @@ class MarlinLinearKernel(MPLinearKernel):
         if not current_platform.is_cuda():
             return False, "Marlin only supported on CUDA"
 
-        if not torch._C._dispatch_has_kernel_for_dispatch_key(
-            "_C::marlin_gemm", "CUDA"
-        ):
+        if not is_marlin_compiled():
             return False, "Marlin kernels were not compiled in this build"
 
         if c.act_type.itemsize == 1:

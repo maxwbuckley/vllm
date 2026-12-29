@@ -619,6 +619,8 @@ class FlashAttentionBackend(AttentionBackend):
 
     @classmethod
     def supports_compute_capability(cls, capability: DeviceCapability) -> bool:
+        if current_platform.is_cuda() and not is_flash_attn_varlen_func_available():
+            return False
         return capability >= DeviceCapability(8, 0)
 
     @classmethod

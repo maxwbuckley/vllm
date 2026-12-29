@@ -272,7 +272,7 @@ class cmake_build_ext(build_ext):
             f"-DVLLM_TARGET_DEVICE={VLLM_TARGET_DEVICE}",
         ]
 
-        extra_cmake_args = envs.CMAKE_ARGS or ""
+        extra_cmake_args = os.environ.get("CMAKE_ARGS", "")
         if "VLLM_BUILD_FLASH_ATTN" not in extra_cmake_args:
             build_flash_attn = os.getenv("VLLM_BUILD_FLASH_ATTN", "1")
             flag = "OFF" if build_flash_attn.lower() in ("0", "false", "off") else "ON"
@@ -1592,20 +1592,17 @@ if not _is_xpu():
     ext_modules.append(CMakeExtension(name="vllm.fs_io_C"))
 
 if _is_cuda():
-    if os.getenv("VLLM_BUILD_FLASH_ATTN", "1").lower() not in ("0", "false", "off"):
-        ext_modules.append(
-            CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C", optional=True)
-        )
-        ext_modules.append(
-            CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C", optional=True)
-        )
-        # FA4 CuteDSL - Python-only component for FA4's cute DSL support
-        # Optional since this doesn't produce a .so file, just copies Python files
-        ext_modules.append(
-            CMakeExtension(
-                name="vllm.vllm_flash_attn._vllm_fa4_cutedsl_C", optional=True
-            )
-        )
+    ext_modules.append(
+        CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C", optional=True)
+    )
+    ext_modules.append(
+        CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C", optional=True)
+    )
+    # FA4 CuteDSL - Python-only component for FA4's cute DSL support
+    # Optional since this doesn't produce a .so file, just copies Python files
+    ext_modules.append(
+        CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa4_cutedsl_C", optional=True)
+    )
     if USE_PRECOMPILED_EXTENSIONS or (
         CUDA_HOME and get_nvcc_cuda_version() >= Version("12.9")
     ):
