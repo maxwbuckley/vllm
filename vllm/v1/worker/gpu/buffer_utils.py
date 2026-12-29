@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import array
-import mmap
-import weakref
 from collections.abc import Collection, Sequence
 from functools import partial
 from typing import Any, TypeAlias
@@ -38,69 +36,13 @@ def set_default_max_concurrency(n: int) -> None:
     _DEFAULT_MAX_CONCURRENCY = max(2, n)
 
 
-def _unregister_uva_mmap(mapping: mmap.mmap, pointer: int) -> None:
-    # Holds `mapping` alive until CUDA has released the registration.
-    try:
-        from vllm.utils.host_memory import unregister_host_range
-
-        unregister_host_range(pointer)
-    except Exception:
-        pass
-    del mapping
-
-
-def _alloc_sm110_l2_cached_host_tensor(
-    size: int | Sequence[int], dtype: torch.dtype
-) -> torch.Tensor | None:
-    """Allocate zeroed host memory registered with cudaHostRegister on SM110.
-
-    Per the CUDA for Tegra application note (cf. host_pinned_kv.py), memory
-    from cudaHostAlloc (`pin_memory=True`) is uncached in the iGPU L2 cache,
-    whereas cudaHostRegister memory is L2-cached with full CPU coherency.
-    Returns None to fall back to `pin_memory=True` if registration fails.
-    """
-    if not (
-        current_platform.is_cuda()
-        and torch.cuda.is_initialized()
-        and current_platform.is_device_capability(110)
-    ):
-        return None
-    shape = (size,) if isinstance(size, int) else tuple(size)
-    numel = 1
-    for dim in shape:
-        numel *= dim
-    nbytes = numel * dtype.itemsize
-    if nbytes == 0:
-        return None
-    page_size = mmap.PAGESIZE
-    alloc_bytes = ((nbytes + page_size - 1) // page_size) * page_size
-    try:
-        from vllm.utils.host_memory import register_host_range
-
-        mapping = mmap.mmap(
-            -1, alloc_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
-        )
-        mapping.madvise(mmap.MADV_DONTFORK)
-    except OSError:
-        return None
-    owner = np.frombuffer(mapping, dtype=np.uint8)
-    ptr = owner.ctypes.data
-    if register_host_range(ptr, alloc_bytes) != 0:
-        mapping.close()
-        return None
-    finalizer = weakref.finalize(owner, _unregister_uva_mmap, mapping, ptr)
-    finalizer.atexit = False  # type: ignore[misc]
-    buf = torch.from_numpy(owner[:nbytes])
-    if not buf.is_pinned():
-        return None
-    return buf.view(dtype).view(shape)
-
-
 class UvaBuffer:
     def __init__(self, size: int | Sequence[int], dtype: torch.dtype):
         if not is_uva_available():
             raise RuntimeError("UVA is not available")
-        cached = _alloc_sm110_l2_cached_host_tensor(size, dtype)
+        from vllm.utils.host_memory import alloc_registered_host_cpu_tensor
+
+        cached = alloc_registered_host_cpu_tensor(size, dtype)
         self.cpu = (
             cached
             if cached is not None

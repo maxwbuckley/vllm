@@ -300,7 +300,9 @@ class Qwen4ExpPLEEmbeddingMethod(QuantizeMethodBase):
         """Copy the ETP-owned rows for `ids` from pinned host memory."""
         row_bytes = layer.embedding_dim * layer.weight.element_size()
         if (
-            row_bytes % 4 == 0
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(110)
+            and row_bytes % 4 == 0
             and layer._uva_weight.is_contiguous()
             and output.is_contiguous()
             and layer._uva_weight.data_ptr() % 4 == 0
