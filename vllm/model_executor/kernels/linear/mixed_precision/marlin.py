@@ -39,6 +39,11 @@ class MarlinLinearKernel(MPLinearKernel):
         if not current_platform.is_cuda():
             return False, "Marlin only supported on CUDA"
 
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(
+            "_C::marlin_gemm", "CUDA"
+        ):
+            return False, "Marlin kernels were not compiled in this build"
+
         if c.act_type.itemsize == 1:
             return False, "Marlin does not support 8-bit activations"
 

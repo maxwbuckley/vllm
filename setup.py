@@ -272,13 +272,14 @@ class cmake_build_ext(build_ext):
             f"-DVLLM_TARGET_DEVICE={VLLM_TARGET_DEVICE}",
         ]
 
-        build_flash_attn = os.getenv("VLLM_BUILD_FLASH_ATTN")
-        if build_flash_attn is not None:
+        extra_cmake_args = envs.CMAKE_ARGS or ""
+        if "VLLM_BUILD_FLASH_ATTN" not in extra_cmake_args:
+            build_flash_attn = os.getenv("VLLM_BUILD_FLASH_ATTN", "1")
             flag = "OFF" if build_flash_attn.lower() in ("0", "false", "off") else "ON"
             cmake_args += [f"-DVLLM_BUILD_FLASH_ATTN={flag}"]
 
-        marlin_dtypes = os.getenv("VLLM_MARLIN_DTYPES")
-        if marlin_dtypes is not None:
+        if "VLLM_MARLIN_DTYPES" not in extra_cmake_args:
+            marlin_dtypes = os.getenv("VLLM_MARLIN_DTYPES", "")
             cmake_args += [f"-DVLLM_MARLIN_DTYPES={marlin_dtypes}"]
 
         verbose = envs.VERBOSE
@@ -368,17 +369,23 @@ class cmake_build_ext(build_ext):
         for ext in self.extensions:
             self.configure(ext)
 
-        # Skip _vllm_fa3_C if CMake excluded it (e.g. non-SM90 CUDA build).
+        # Skip FlashAttention targets that CMake disabled (e.g. non-SM90 build
+        # skipping _vllm_fa3_C, or VLLM_BUILD_FLASH_ATTN=OFF via env/CMAKE_ARGS).
+        fa_disabled = False
         fa3_disabled = False
         cache_path = os.path.join(self.build_temp, "CMakeCache.txt")
         if os.path.isfile(cache_path):
             with open(cache_path) as f:
-                fa3_disabled = "VLLM_FA3_BUILT:INTERNAL=OFF" in f.read()
+                cache_text = f.read()
+            fa_disabled = "VLLM_BUILD_FLASH_ATTN:BOOL=OFF" in cache_text
+            fa3_disabled = "VLLM_FA3_BUILT:INTERNAL=OFF" in cache_text
 
+        fa_targets = {"_vllm_fa2_C", "_vllm_fa3_C", "_vllm_fa4_cutedsl_C"}
         active_extensions = [
             ext
             for ext in self.extensions
-            if not (fa3_disabled and target_name(ext.name) == "_vllm_fa3_C")
+            if not (fa_disabled and target_name(ext.name) in fa_targets)
+            and not (fa3_disabled and target_name(ext.name) == "_vllm_fa3_C")
         ]
         targets = [target_name(ext.name) for ext in active_extensions]
 
@@ -1586,7 +1593,9 @@ if not _is_xpu():
 
 if _is_cuda():
     if os.getenv("VLLM_BUILD_FLASH_ATTN", "1").lower() not in ("0", "false", "off"):
-        ext_modules.append(CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C"))
+        ext_modules.append(
+            CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa2_C", optional=True)
+        )
         ext_modules.append(
             CMakeExtension(name="vllm.vllm_flash_attn._vllm_fa3_C", optional=True)
         )

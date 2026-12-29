@@ -178,7 +178,7 @@ __global__ __launch_bounds__(
 
 template <typename InputT, int kBlockSize, int kEPB, int kNumTokens,
           int kNumExperts, int kHiddenDim, int kTGroups = 1>
-static void launchFp32RouterGemm(float* output, InputT const* mat_a,
+inline void launchFp32RouterGemm(float* output, InputT const* mat_a,
                                  float const* mat_b, cudaStream_t stream) {
   static_assert(kNumExperts % kEPB == 0);
   cudaLaunchConfig_t config;
@@ -198,7 +198,7 @@ static void launchFp32RouterGemm(float* output, InputT const* mat_a,
       output, mat_a, mat_b);
 }
 
-static bool isBlackwellFamily() {
+inline bool isBlackwellFamily() {
   static int sm = []() {
     int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);

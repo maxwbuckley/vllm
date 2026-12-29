@@ -560,6 +560,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       endif()
       generate_cuda_sources(marlin
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+        STAMP_FILE "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/.marlin_gen_key"
         ARGS ${CUDA_ARCHS_STR} ${_MARLIN_GEN_EXTRA_ARGS})
       set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
       file(GLOB MARLIN_FP16_SRCS
@@ -600,6 +601,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
       generate_cuda_sources(moe_marlin
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
+        STAMP_FILE "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16/.marlin_gen_key"
         ARGS ${CUDA_ARCHS_STR}
           "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16"
           ${_MARLIN_GEN_EXTRA_ARGS})
