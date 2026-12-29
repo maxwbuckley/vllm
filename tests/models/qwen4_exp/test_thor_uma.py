@@ -215,3 +215,38 @@ def test_fuzz_pinned_ple_u32_kernel_matches_byte_kernel_sm110():
         assert torch.equal(out_u8, out_u32), (
             f"u32 pinned PLE kernel mismatch for ({num_rows}, {row_bytes})"
         )
+
+
+@requires_thor
+def test_fuzz_sm110_l2_cached_uva_buffer_coherency():
+    import gc
+
+    from vllm.v1.worker.gpu.buffer_utils import (
+        UvaBuffer,
+        _alloc_sm110_l2_cached_host_tensor,
+    )
+
+    torch.cuda.init()
+    for shape, dtype in (
+        ((16,), torch.int32),
+        ((8, 32), torch.int64),
+        ((4, 64), torch.float32),
+        ((3, 17), torch.uint8),
+    ):
+        raw = _alloc_sm110_l2_cached_host_tensor(shape, dtype)
+        assert raw is not None and raw.is_pinned()
+        assert tuple(raw.shape) == shape and raw.dtype == dtype
+
+        buf = UvaBuffer(shape, dtype)
+        assert buf.cpu.is_pinned()
+        vals = torch.arange(buf.cpu.numel(), dtype=dtype).reshape(shape)
+        buf.cpu.copy_(vals)
+        gpu_view = buf.uva()
+        assert gpu_view.is_cuda
+        assert torch.equal(gpu_view.cpu(), vals)
+        # Mutate via GPU kernel and verify coherent CPU visibility
+        gpu_view.add_(1)
+        torch.cuda.synchronize()
+        assert torch.equal(buf.cpu, vals + 1)
+        del gpu_view, buf, raw
+    gc.collect()

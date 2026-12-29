@@ -60,7 +60,9 @@ def _alloc_sm110_l2_cached_host_tensor(
     Returns None to fall back to `pin_memory=True` if registration fails.
     """
     if not (
-        current_platform.is_cuda() and current_platform.is_device_capability(110)
+        current_platform.is_cuda()
+        and torch.cuda.is_initialized()
+        and current_platform.is_device_capability(110)
     ):
         return None
     shape = (size,) if isinstance(size, int) else tuple(size)

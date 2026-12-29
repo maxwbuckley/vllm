@@ -184,7 +184,30 @@ Controlled A/B (`gpuq` job `202`, identical FP8 dense+`lm_head` + Marlin W4A16 N
 2. **THP Huge Pages + Vectorized `int32` Pinned PLE Lookup (`vllm/models/qwen4_exp/common/ngram_embedding.py`):** When `cpu_offload=True` is explicitly enabled on SM110, requests `MADV_HUGEPAGE` before `cudaHostRegister` and uses `_lookup_ple_embedding_from_pinned_u32_kernel` for 4-byte-aligned rows.
 3. **L2-Cached `cudaHostRegister` Backing for `UvaBuffer` on Thor (`vllm/v1/worker/gpu/buffer_utils.py`):** Per NVIDIA's CUDA for Tegra appnote (and `host_pinned_kv.py`), `cudaHostAlloc` (`pin_memory=True`) is uncached in the iGPU L2 cache; registering `UvaBuffer` host pages via `mmap` + `MADV_DONTFORK` + `cudaHostRegister` on SM110 enables GPU L2 caching with full CPU coherency.
 
-### 7.3 Active Benchmarks Next (`gpuq` job `203`)
-- Lossless BF16 target + UMA PLE-on-GPU + Marlin NVFP4 MTP drafter (`k=5`).
-- FP8 dense+`lm_head` + UMA PLE-on-GPU at `k=6` and `k=7` (now free of 4 KB TLB stalls!).
-- FP8 KV cache (`--kv-cache-dtype fp8`) + UMA PLE-on-GPU + FP8 dense+`lm_head` + Marlin NVFP4 drafter (`k=5`) — targeting ~2M-token KV cache + speed/PPL verification.
+### 7.3 Wave 2 Sweep Results: MTP `k=5, 6, 7` + FP8 KV Cache (`gpuq` job `203`)
+All runs use Rust frontend (`vllm-rs`) + UMA GPU-resident PLE (`cpu_offload=False`) + L2-cached `cudaHostRegister` `UvaBuffer` + FP8 dense+`lm_head` + Marlin W4A16 NVFP4 MTP drafter (`gpu_memory_utilization=0.75`):
+
+| Workload (`c=1`) | Baseline (`0.36.0`, BF16 KV, no MTP) | UMA PLE-GPU `k=5` (BF16 KV) | UMA PLE-GPU `k=6` (BF16 KV) | UMA PLE-GPU `k=7` (BF16 KV) | **UMA PLE-GPU `k=5` + FP8 KV** |
+|---|---:|---:|---:|---:|---:|
+| `chat_short_nothink` TTFT / Dec | ~280 ms / 42.7 t/s | 161.0 ms / 75.2 t/s | 155.1 ms / 65.9 t/s | 162.4 ms / 71.7 t/s | **146.6 ms / 72.4 t/s** |
+| `code_1k_cold` TTFT / Dec | ~450 ms / 42.7 t/s | **256.1 ms / 99.4 t/s** | 287.2 ms / 82.8 t/s | 283.4 ms / 94.3 t/s | 280.4 ms / 89.2 t/s |
+| `code_4k_cold` TTFT / Dec | ~950 ms / 42.5 t/s | 775.5 ms / 88.9 t/s | 751.8 ms / 84.0 t/s | 763.6 ms / 81.7 t/s | **743.4 ms / 86.2 t/s** |
+| `repo_16k_cold` TTFT / Dec | 2,979 ms / 42.5 t/s | 2,845.9 ms / 75.8 t/s | 3,960.2 ms / 75.4 t/s | 2,866.4 ms / 70.2 t/s | **2,770.2 ms / 81.3 t/s** |
+| `repo_32k_cold` TTFT / Dec | 6,015 ms / 42.4 t/s | 5,784.3 ms / 105.7 t/s | 5,795.3 ms / 100.0 t/s | 5,820.4 ms / 110.1 t/s | **5,557.6 ms / 110.7 t/s** |
+| `repo_32k_cached` TTFT / Dec | 266 ms / 42.3 t/s | 270.8 ms / 88.9 t/s | **200.4 ms** / 95.2 t/s | 238.8 ms / 78.8 t/s | 274.2 ms / **107.5 t/s** |
+| `reasoning_1k_think` TTFT / Dec | ~320 ms / 42.8 t/s | 256.8 ms / **95.3 t/s** | 271.4 ms / 92.5 t/s | 274.9 ms / 83.5 t/s | **243.3 ms** / 93.7 t/s |
+| Steady step ITL `p50` / `p95` | 23.4 ms | 38.0–38.9 / 39.3–40.3 ms | 41.6–42.9 / 42.8–44.2 ms | 45.0–46.6 / 46.1–47.7 ms | **37.9–39.1 / 38.8–40.6 ms** |
+| GPU KV Cache Capacity | 1.46M tokens | 1.08M tokens | 1.08M tokens | 1.08M tokens | **1.42M tokens (38.6× @ 36k!)** |
+| Exact PPL (Δ vs `3.0024`) / Tasks | `3.0024` (ref) / 8/8 | `3.0223` (+0.66%) / 8/8* | `3.0248` (+0.75%) / **8/8** | `3.0260` (+0.79%) / **8/8** | **`3.0206` (+0.61%) / 8/8** |
+
+**Recommended Daily-Driver Launch Command for Single-User Qwen4-35B-A3B-NVFP4 on Jetson AGX Thor (2.6× decode, 4,435 tok/s 32k prefill, 147 ms short TTFT, 1.42M KV cache, +0.61% PPL, 8/8 tasks):**
+```bash
+vllm serve /home/max/models/Qwen4-35B-A3B-NVFP4 \
+  --max-model-len 36864 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.75 --kv-cache-dtype fp8 --enable-prefix-caching \
+  --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --quantization-config '{"targets":{"*linear_attn.in_proj_qkvz*":"fp8_per_channel","*linear_attn.out_proj*":"fp8_per_channel","*self_attn.qkv_proj*":"fp8_per_channel","*self_attn.o_proj*":"fp8_per_channel","*shared_expert.gate_up_proj*":"fp8_per_channel","*shared_expert.down_proj*":"fp8_per_channel","re:.*lm_head$":"fp8_per_channel"}}' \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":5,"quantization":"nvfp4_per_token"}'
+```
+*(With PR #1 + PR #2 merged, both the Rust frontend `vllm-rs` and GPU-resident PLE `engram_config.cpu_offload=False` are automatic defaults on Thor!)*
