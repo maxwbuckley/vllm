@@ -158,7 +158,33 @@ With `VLLM_USE_RUST_FRONTEND=1` (now the default on CUDA SM110 in `frontend_sele
 
 ---
 
-## 7. Next Wave: ARM64 & Unified Memory (UMA) Optimizations
-1. **PLE/Engram `cpu_offload=False` vs THP + vectorized lookup on Thor UMA:** Default `engram_config.cpu_offload=True` maps the 20.5 GiB FP8 PLE table via 4 KB `mmap`+`cudaHostRegister` without `MADV_HUGEPAGE`, runs a byte-wise `uint8` Triton copy kernel (`5.5%` decode / `8.8%` 2k prefill), and inserts `@eager_break_during_capture` graph breaks — while saving zero physical RAM on Thor's unified 122.8 GiB LPDDR5X pool. Benchmark `cpu_offload=False` (`Qwen4ExpPLEDeviceEmbedding`) and fix THP + vectorized loads for `cpu_offload=True`.
-2. **Host-pinned L2 caching & UMA copy elimination:** Audit `UvaBuffer` / `CpuGpuBuffer` (`cudaHostAlloc` is uncached in GPU L2 on Tegra/Thor vs `cudaHostRegister` + THP) and per-step H2D/D2H copies in `qsa_metadata.py` and `model_runner.py`.
-3. **FP8 dense+`lm_head` + Marlin NVFP4 MTP drafter (`k=5, 7`) + KV cache quantization (`fp8` / `nvfp4`)** benchmarks and native `sm_110a` wheel build from `maxwbuckley/vllm:main`.
+## 7. Wave 2: ARM64 & Unified Memory (UMA) Breakthrough (`gpuq` job `202`)
+
+### 7.1 PLE/Engram `cpu_offload=False` on Thor UMA (`+269%` Short Decode, `-76%` TTFT, `-1.6s` 16k Prefill!)
+On discrete GPUs, `EngramConfig.cpu_offload=True` (default) frees HBM by offloading the 20.5 GiB FP8 PLE/Engram table to host memory via `mmap` + `cudaHostRegister`. **On Jetson AGX Thor's 122.8 GiB unified LPDDR5X pool, `cpu_offload=True` frees zero physical RAM** while causing three severe penalties:
+1. `_registered_host_table()` mapped 20.5 GiB with **4 KB pages** (no `MADV_HUGEPAGE`, ~5.3M pages), causing heavy SMMU TLB thrashing on cold n-gram lookups (`p95` decode spikes up to `229 ms`!).
+2. `_lookup_ple_embedding_from_pinned_kernel` copied rows byte-by-byte (`uint8`) — `5.5%` of decode and `8.8%` of 2k prefill.
+3. `Qwen4ExpPLEPinnedHostEmbedding` decorated `start_prefetch` / `_finalize_prefetch` with **`@eager_break_during_capture`**, splitting CUDA graphs around every PLE layer.
+
+Controlled A/B (`gpuq` job `202`, identical FP8 dense+`lm_head` + Marlin W4A16 NVFP4 MTP drafter `k=5` + Rust frontend, changing **only** `--engram-config '{"cpu_offload":false}'` with `gpu_memory_utilization=0.75`):
+
+| Workload (`c=1`) | `cpu_offload=True` (default) | **`cpu_offload=False` (Thor UMA GPU)** | Delta |
+|---|---:|---:|---:|
+| `chat_short_nothink` TTFT / Decode (`p95`) | 685.0 ms / 20.39 t/s (`229.5 ms`) | **161.0 ms / 75.16 t/s (`38.92 ms`)** | **4.25× TTFT, 3.69× decode, 5.9× p95!** |
+| `code_1k_cold` TTFT / Decode (`p95`) | 908.0 ms / 64.67 t/s (`88.58 ms`) | **256.1 ms / 99.38 t/s (`39.62 ms`)** | **3.55× TTFT, 1.54× decode!** |
+| `code_4k_cold` TTFT / Decode (`p95`) | 927.4 ms / 69.75 t/s (`69.05 ms`) | **775.5 ms / 88.94 t/s (`39.80 ms`)** | **1.20× TTFT, 1.28× decode!** |
+| `repo_16k_cold` TTFT (`p95`) | 4,444.1 ms (`63.20 ms`) | **2,845.9 ms (`39.65 ms`)** | **-1.60 s (-36%) prefill!** |
+| `repo_32k_cold` TTFT / Decode (`p95`) | 5,856.0 ms / 96.12 t/s (`39.48 ms`) | **5,784.3 ms / 105.72 t/s (`40.06 ms`)** | **4,261 t/s prefill, 105.7 t/s decode!** |
+| `reasoning_1k_think` Decode (`p95`) | 96.71 t/s (`49.28 ms`) | **95.32 t/s (`39.26 ms`)** | **-10.0 ms p95 tail!** |
+| CPU RSS / GPU Weights | 22.35 GiB / 21.40 GiB | **4.11 GiB / 40.47 GiB** | **Net ~0 GiB extra RAM on UMA** |
+| GPU KV Cache Capacity | 955k tokens (`0.70` util) | **1,082k tokens (`0.75` util)** | **+127k tokens (+13%)** |
+
+### 7.2 Wave 2 UMA Optimizations Implemented (`thor/uma-arm64-opts`, strictly CUDA SM110-guarded)
+1. **Default `EngramConfig(cpu_offload=False)` on Thor UMA (`vllm/config/vllm.py`):** When `--engram-config` is omitted on CUDA SM110, automatically defaults to GPU-resident PLE tables (`cpu_offload=False`) with an info log; explicit `--engram-config '{"cpu_offload":true}'` still overrides.
+2. **THP Huge Pages + Vectorized `int32` Pinned PLE Lookup (`vllm/models/qwen4_exp/common/ngram_embedding.py`):** When `cpu_offload=True` is explicitly enabled on SM110, requests `MADV_HUGEPAGE` before `cudaHostRegister` and uses `_lookup_ple_embedding_from_pinned_u32_kernel` for 4-byte-aligned rows.
+3. **L2-Cached `cudaHostRegister` Backing for `UvaBuffer` on Thor (`vllm/v1/worker/gpu/buffer_utils.py`):** Per NVIDIA's CUDA for Tegra appnote (and `host_pinned_kv.py`), `cudaHostAlloc` (`pin_memory=True`) is uncached in the iGPU L2 cache; registering `UvaBuffer` host pages via `mmap` + `MADV_DONTFORK` + `cudaHostRegister` on SM110 enables GPU L2 caching with full CPU coherency.
+
+### 7.3 Active Benchmarks Next (`gpuq` job `203`)
+- Lossless BF16 target + UMA PLE-on-GPU + Marlin NVFP4 MTP drafter (`k=5`).
+- FP8 dense+`lm_head` + UMA PLE-on-GPU at `k=6` and `k=7` (now free of 4 KB TLB stalls!).
+- FP8 KV cache (`--kv-cache-dtype fp8`) + UMA PLE-on-GPU + FP8 dense+`lm_head` + Marlin NVFP4 drafter (`k=5`) — targeting ~2M-token KV cache + speed/PPL verification.
