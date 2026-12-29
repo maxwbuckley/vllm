@@ -44,6 +44,9 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
 )
 from vllm.model_executor.model_loader.reload.layerwise import get_layerwise_info
 from vllm.model_executor.offloader import UVAOffloader, get_offloader
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    retire_parameter,
+)
 from vllm.model_executor.utils import replace_parameter
 from vllm.platforms import current_platform
 
@@ -249,11 +252,17 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 "(SM100/SM110) or ROCm GPU."
             )
         super().__init__(moe)
+        # SM110 (Jetson AGX Thor) has no W4A4 NVFP4 MoE backend yet; use W4A16
+        # MarlinExperts (matching checkpoint-quantized ModelOpt NVFP4 MoE)
+        # rather than slow Triton emulation.
+        if current_platform.is_device_capability(110):
+            self.activation_quant_key = None
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,
             activation_key=self.activation_quant_key,
         )
+        self.uses_input_scales = True
 
     @property
     def per_token_activation(self) -> bool:
@@ -358,11 +367,16 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
         replace_parameter(layer, "w13_weight", w13)
         replace_parameter(layer, "w13_weight_scale", w13_scale)
         replace_parameter(layer, "w13_weight_scale_2", w13_scale_2)
-        replace_parameter(layer, "w13_input_scale", a13_scale)
         replace_parameter(layer, "w2_weight", w2)
         replace_parameter(layer, "w2_weight_scale", w2_scale)
         replace_parameter(layer, "w2_weight_scale_2", w2_scale_2)
-        replace_parameter(layer, "w2_input_scale", a2_scale)
+        self.uses_input_scales = a13_scale is not None
+        if self.uses_input_scales:
+            replace_parameter(layer, "w13_input_scale", a13_scale)
+            replace_parameter(layer, "w2_input_scale", a2_scale)
+        else:
+            retire_parameter(layer, "w13_input_scale")
+            retire_parameter(layer, "w2_input_scale")
 
         if self.moe_kernel is None:
             self.moe_quant_config = self.get_fused_moe_quant_config(layer)
@@ -394,8 +408,8 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
             w2_scale=layer.w2_weight_scale,
             w13_scale_2=layer.w13_weight_scale_2,
             w2_scale_2=layer.w2_weight_scale_2,
-            a13_scale=layer.w13_input_scale,
-            a2_scale=layer.w2_input_scale,
+            a13_scale=layer.w13_input_scale if self.uses_input_scales else None,
+            a2_scale=layer.w2_input_scale if self.uses_input_scales else None,
             swiglu_limit=getattr(layer, "swiglu_limit", None),
             layer=layer,
         )

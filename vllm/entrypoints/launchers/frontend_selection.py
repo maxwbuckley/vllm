@@ -188,7 +188,14 @@ def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | 
     if plugins := [p for p in plugins if not _frontend_neutral(p)]:
         return f"general-plugin: {', '.join(p.name for p in plugins)}"
     if facts.supports_multimodal_inputs:
-        return "multimodal"
+        from vllm.platforms import current_platform
+
+        # On Jetson AGX Thor (SM110), default to the Rust frontend whenever
+        # vllm-rs dry-run supports the configuration, avoiding Python tokenizer
+        # and SSE overhead on the unified LPDDR5X bus (opt out with
+        # VLLM_USE_RUST_FRONTEND=0).
+        if not current_platform.is_device_capability(110):
+            return "multimodal"
     if facts.mistral_tokenizer:
         return "mistral-tokenizer"
     return None
