@@ -158,7 +158,59 @@ With `VLLM_USE_RUST_FRONTEND=1` (now the default on CUDA SM110 in `frontend_sele
 
 ---
 
-## 7. Next Wave: ARM64 & Unified Memory (UMA) Optimizations
-1. **PLE/Engram `cpu_offload=False` vs THP + vectorized lookup on Thor UMA:** Default `engram_config.cpu_offload=True` maps the 20.5 GiB FP8 PLE table via 4 KB `mmap`+`cudaHostRegister` without `MADV_HUGEPAGE`, runs a byte-wise `uint8` Triton copy kernel (`5.5%` decode / `8.8%` 2k prefill), and inserts `@eager_break_during_capture` graph breaks — while saving zero physical RAM on Thor's unified 122.8 GiB LPDDR5X pool. Benchmark `cpu_offload=False` (`Qwen4ExpPLEDeviceEmbedding`) and fix THP + vectorized loads for `cpu_offload=True`.
-2. **Host-pinned L2 caching & UMA copy elimination:** Audit `UvaBuffer` / `CpuGpuBuffer` (`cudaHostAlloc` is uncached in GPU L2 on Tegra/Thor vs `cudaHostRegister` + THP) and per-step H2D/D2H copies in `qsa_metadata.py` and `model_runner.py`.
-3. **FP8 dense+`lm_head` + Marlin NVFP4 MTP drafter (`k=5, 7`) + KV cache quantization (`fp8` / `nvfp4`)** benchmarks and native `sm_110a` wheel build from `maxwbuckley/vllm:main`.
+## 7. Wave 2: ARM64 & Unified Memory (UMA) Breakthrough (`gpuq` job `202`)
+
+### 7.1 PLE/Engram `cpu_offload=False` on Thor UMA (`+269%` Short Decode, `-76%` TTFT, `-1.6s` 16k Prefill!)
+On discrete GPUs, `EngramConfig.cpu_offload=True` (default) frees HBM by offloading the 20.5 GiB FP8 PLE/Engram table to host memory via `mmap` + `cudaHostRegister`. **On Jetson AGX Thor's 122.8 GiB unified LPDDR5X pool, `cpu_offload=True` frees zero physical RAM** while causing three severe penalties:
+1. `_registered_host_table()` mapped 20.5 GiB with **4 KB pages** (no `MADV_HUGEPAGE`, ~5.3M pages), causing heavy SMMU TLB thrashing on cold n-gram lookups (`p95` decode spikes up to `229 ms`!).
+2. `_lookup_ple_embedding_from_pinned_kernel` copied rows byte-by-byte (`uint8`) — `5.5%` of decode and `8.8%` of 2k prefill.
+3. `Qwen4ExpPLEPinnedHostEmbedding` decorated `start_prefetch` / `_finalize_prefetch` with **`@eager_break_during_capture`**, splitting CUDA graphs around every PLE layer.
+
+Controlled A/B (`gpuq` job `202`, identical FP8 dense+`lm_head` + Marlin W4A16 NVFP4 MTP drafter `k=5` + Rust frontend, changing **only** `--engram-config '{"cpu_offload":false}'` with `gpu_memory_utilization=0.75`):
+
+| Workload (`c=1`) | `cpu_offload=True` (default) | **`cpu_offload=False` (Thor UMA GPU)** | Delta |
+|---|---:|---:|---:|
+| `chat_short_nothink` TTFT / Decode (`p95`) | 685.0 ms / 20.39 t/s (`229.5 ms`) | **161.0 ms / 75.16 t/s (`38.92 ms`)** | **4.25× TTFT, 3.69× decode, 5.9× p95!** |
+| `code_1k_cold` TTFT / Decode (`p95`) | 908.0 ms / 64.67 t/s (`88.58 ms`) | **256.1 ms / 99.38 t/s (`39.62 ms`)** | **3.55× TTFT, 1.54× decode!** |
+| `code_4k_cold` TTFT / Decode (`p95`) | 927.4 ms / 69.75 t/s (`69.05 ms`) | **775.5 ms / 88.94 t/s (`39.80 ms`)** | **1.20× TTFT, 1.28× decode!** |
+| `repo_16k_cold` TTFT (`p95`) | 4,444.1 ms (`63.20 ms`) | **2,845.9 ms (`39.65 ms`)** | **-1.60 s (-36%) prefill!** |
+| `repo_32k_cold` TTFT / Decode (`p95`) | 5,856.0 ms / 96.12 t/s (`39.48 ms`) | **5,784.3 ms / 105.72 t/s (`40.06 ms`)** | **4,261 t/s prefill, 105.7 t/s decode!** |
+| `reasoning_1k_think` Decode (`p95`) | 96.71 t/s (`49.28 ms`) | **95.32 t/s (`39.26 ms`)** | **-10.0 ms p95 tail!** |
+| CPU RSS / GPU Weights | 22.35 GiB / 21.40 GiB | **4.11 GiB / 40.47 GiB** | **Net ~0 GiB extra RAM on UMA** |
+| GPU KV Cache Capacity | 955k tokens (`0.70` util) | **1,082k tokens (`0.75` util)** | **+127k tokens (+13%)** |
+
+### 7.2 Wave 2 UMA Optimizations Implemented (`thor/uma-arm64-opts`, strictly CUDA SM110-guarded)
+1. **Default `EngramConfig(cpu_offload=False)` on Thor UMA DP=1 (`vllm/config/vllm.py`):** When `--engram-config` is omitted on CUDA SM110 with `data_parallel_size <= 1`, automatically defaults to GPU-resident PLE tables (`cpu_offload=False`) with an info log; explicit `--engram-config '{"cpu_offload":true}'` and DP>1 still preserve host offload.
+2. **THP Huge Pages for Explicit `cpu_offload=True` (`vllm/models/qwen4_exp/common/ngram_embedding.py`):** Requests `MADV_HUGEPAGE` before `cudaHostRegister` on SM110 so multi-GiB pinned PLE tables use 2 MB huge pages instead of millions of 4 KB pages. *(Isolated `gpuq` job `208` microbenchmark showed Triton already vectorizes the existing `uint8` kernel at `11.16 µs` vs `16.68 µs` for a `uint32` variant, so the `uint8` kernel was kept unchanged.)*
+3. **L2-Cached `cudaHostRegister` Backing for `UvaBuffer` on Thor (`vllm/utils/host_memory.py`, `vllm/v1/worker/gpu/buffer_utils.py`):** Per NVIDIA's CUDA for Tegra appnote (and `host_pinned_kv.py`), `cudaHostAlloc` (`pin_memory=True`) is uncached in the iGPU L2 cache; registering `UvaBuffer` host pages via `mmap` + `MADV_DONTFORK` + `MADV_DONTDUMP` + `cudaHostRegister` on SM110 enables GPU L2 caching with full CPU coherency. Isolated `gpuq` job `208` GPU repeated-read microbenchmark on Thor:
+   - `4 KB`: `8.86 µs` (`cudaHostAlloc`) → **`8.34 µs` (`cudaHostRegister`, 1.06×)**
+   - `64 KB`: `15.57 µs` → **`13.78 µs` (1.13×)**
+   - `1024 KB`: `29.05 µs` → **`24.26 µs` (1.20×)**
+
+### 7.3 Wave 2 Sweep Results: MTP `k=5, 6, 7` + FP8 KV Cache (`gpuq` jobs `202`, `203`)
+All runs use Rust frontend (`vllm-rs`) + UMA GPU-resident PLE (`cpu_offload=False`) + FP8 dense+`lm_head` + Marlin W4A16 NVFP4 MTP drafter (`gpu_memory_utilization=0.75`; `k=5` BF16 KV is from job `202` before `UvaBuffer` L2 caching, while `k=6`, `k=7`, and `FP8 KV` are from job `203` with L2-cached `UvaBuffer`):
+
+| Workload (`c=1`) | Baseline (`0.36.0`, BF16 KV, no MTP) | UMA PLE-GPU `k=5` (BF16 KV) | UMA PLE-GPU `k=6` (BF16 KV) | UMA PLE-GPU `k=7` (BF16 KV) | **UMA PLE-GPU `k=5` + FP8 KV** |
+|---|---:|---:|---:|---:|---:|
+| `chat_short_nothink` TTFT / Dec | ~280 ms / 42.7 t/s | 161.0 ms / 75.2 t/s | 155.1 ms / 65.9 t/s | 162.4 ms / 71.7 t/s | **146.6 ms / 72.4 t/s** |
+| `code_1k_cold` TTFT / Dec | ~450 ms / 42.7 t/s | **256.1 ms / 99.4 t/s** | 287.2 ms / 82.8 t/s | 283.4 ms / 94.3 t/s | 280.4 ms / 89.2 t/s |
+| `code_4k_cold` TTFT / Dec | ~950 ms / 42.5 t/s | 775.5 ms / 88.9 t/s | 751.8 ms / 84.0 t/s | 763.6 ms / 81.7 t/s | **743.4 ms / 86.2 t/s** |
+| `repo_16k_cold` TTFT / Dec | 2,979 ms / 42.5 t/s | 2,845.9 ms / 75.8 t/s | 3,960.2 ms / 75.4 t/s | 2,866.4 ms / 70.2 t/s | **2,770.2 ms / 81.3 t/s** |
+| `repo_32k_cold` TTFT / Dec | 6,015 ms / 42.4 t/s | 5,784.3 ms / 105.7 t/s | 5,795.3 ms / 100.0 t/s | 5,820.4 ms / 110.1 t/s | **5,557.6 ms / 110.7 t/s** |
+| `repo_32k_cached` TTFT / Dec | 266 ms / 42.3 t/s | 270.8 ms / 88.9 t/s | **200.4 ms** / 95.2 t/s | 238.8 ms / 78.8 t/s | 274.2 ms / **107.5 t/s** |
+| `reasoning_1k_think` TTFT / Dec | ~320 ms / 42.8 t/s | 256.8 ms / **95.3 t/s** | 271.4 ms / 92.5 t/s | 274.9 ms / 83.5 t/s | **243.3 ms** / 93.7 t/s |
+| Steady step ITL `p50` / `p95` | 23.4 ms | 38.0–38.9 / 39.3–40.3 ms | 41.6–42.9 / 42.8–44.2 ms | 45.0–46.6 / 46.1–47.7 ms | **37.9–39.1 / 38.8–40.6 ms** |
+| GPU KV Cache Capacity | 1.46M tokens | 1.08M tokens | 1.08M tokens | 1.08M tokens | **1.42M tokens (38.6× @ 36k!)** |
+| Exact PPL (Δ vs `3.0024`) / Tasks | `3.0024` (ref) / 8/8 | `3.0223` (+0.66%) / 8/8* | `3.0248` (+0.75%) / **8/8** | `3.0260` (+0.79%) / **8/8** | **`3.0206` (+0.61%) / 8/8** |
+
+**Recommended Daily-Driver Launch Command for Single-User Qwen4-35B-A3B-NVFP4 on Jetson AGX Thor (2.6× decode, 4,435 tok/s 32k prefill, 147 ms short TTFT, 1.42M KV cache, +0.61% PPL, 8/8 tasks):**
+```bash
+vllm serve /home/max/models/Qwen4-35B-A3B-NVFP4 \
+  --max-model-len 36864 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.75 --kv-cache-dtype fp8 --enable-prefix-caching \
+  --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --quantization-config '{"targets":{"*linear_attn.in_proj_qkvz*":"fp8_per_channel","*linear_attn.out_proj*":"fp8_per_channel","*self_attn.qkv_proj*":"fp8_per_channel","*self_attn.o_proj*":"fp8_per_channel","*shared_expert.gate_up_proj*":"fp8_per_channel","*shared_expert.down_proj*":"fp8_per_channel","re:.*lm_head$":"fp8_per_channel"}}' \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":5,"quantization":"nvfp4_per_token"}'
+```
+*(With PR #1 + PR #2 merged, both the Rust frontend `vllm-rs` and GPU-resident PLE `engram_config.cpu_offload=False` are automatic defaults on Thor!)*

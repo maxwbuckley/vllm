@@ -3211,7 +3211,10 @@ def test_engram_model_support(
     assert (resolved.engram_config is not None) == supported
     if supported:
         assert resolved.engram_config is not None
-        assert resolved.engram_config.cpu_offload is True
+        expected_offload = not (
+            current_platform.is_cuda() and current_platform.is_device_capability(110)
+        )
+        assert resolved.engram_config.cpu_offload is expected_offload
 
 
 def test_engram_cpu_offload_default():
@@ -3309,7 +3312,11 @@ def test_engram_draft_config_validates_target(monkeypatch, target_has_ple, expli
         assert (config.engram_config is not None) == target_has_ple
         if target_has_ple:
             assert config.engram_config is not None
-            assert config.engram_config.cpu_offload is True
+            expected_offload = explicit or not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability(110)
+            )
+            assert config.engram_config.cpu_offload is expected_offload
 
 
 @pytest.mark.parametrize(

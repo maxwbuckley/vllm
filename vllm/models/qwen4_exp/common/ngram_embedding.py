@@ -729,6 +729,18 @@ def _registered_host_table(
         mapping = mmap.mmap(-1, num_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
         # A fork must not copy-on-write the pinned pages into the child.
         mapping.madvise(mmap.MADV_DONTFORK)
+        # On Jetson AGX Thor (CUDA SM110 UMA), request transparent huge pages
+        # before cudaHostRegister so multi-GiB PLE tables do not thrash the
+        # SMMU TLB with millions of 4 KB pages.
+        if (
+            current_platform.is_cuda()
+            and current_platform.is_device_capability(110)
+            and hasattr(mmap, "MADV_HUGEPAGE")
+        ):
+            try:
+                mapping.madvise(mmap.MADV_HUGEPAGE)
+            except OSError:
+                pass
     except (AssertionError, AttributeError, OSError) as exc:
         logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
         return None

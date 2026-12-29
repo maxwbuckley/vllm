@@ -1770,7 +1770,25 @@ class VllmConfig:
         if self.engram_config is None:
             if not model_has_engram_layers(model_config):
                 return
-            self.engram_config = EngramConfig()
+            # On Jetson AGX Thor (CUDA SM110 unified LPDDR5X), CPU-offloading
+            # PLE/Engram tables for a single replica saves zero physical RAM
+            # while incurring 4 KB SMMU TLB misses and eager CUDA-graph breaks;
+            # default to GPU-resident tables unless the user explicitly sets
+            # --engram-config or enables data parallelism (which benefits from
+            # shared host memory across replicas).
+            is_thor_single_dp = (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability(110)
+                and self.parallel_config.data_parallel_size <= 1
+            )
+            if is_thor_single_dp:
+                logger.info_once(
+                    "Jetson AGX Thor (SM110 UMA) detected: defaulting "
+                    "engram_config.cpu_offload=False for GPU-resident PLE "
+                    "tables (counts toward gpu_memory_utilization; pass "
+                    "--engram-config '{\"cpu_offload\":true}' to override)."
+                )
+            self.engram_config = EngramConfig(cpu_offload=not is_thor_single_dp)
         self.engram_config.verify_model_config(model_config)
         self.engram_config.resolve_dp_shared_memory(self.parallel_config, model_config)
         self.engram_config.verify_parallel_config(self.parallel_config)

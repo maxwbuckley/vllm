@@ -6,8 +6,11 @@ import ctypes
 import functools
 import math
 import mmap
+import weakref
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from vllm.logger import init_logger
@@ -163,3 +166,80 @@ def host_registration_ranges(
         start = end
     ranges.append((start, total_size))
     return tuple(ranges)
+
+
+# Retain mappings whose CUDA unregistration failed so the OS does not unmap or
+# reuse virtual addresses that CUDA still tracks as registered.
+_LEAKED_REGISTERED_MAPPINGS: list[mmap.mmap] = []
+
+
+def _unregister_registered_mmap(mapping: mmap.mmap, pointer: int) -> None:
+    """Drain GPU readers, unregister `pointer`, and release `mapping`."""
+    try:
+        if torch.cuda.is_initialized():
+            torch.accelerator.synchronize()
+        err = unregister_host_range(pointer)
+    except Exception as exc:
+        logger.debug("cudaHostUnregister of UMA buffer failed: %s", exc)
+        _LEAKED_REGISTERED_MAPPINGS.append(mapping)
+        return
+    if err != 0:
+        logger.warning(
+            "cudaHostUnregister of UMA buffer failed: %s", host_error_text(err)
+        )
+        _LEAKED_REGISTERED_MAPPINGS.append(mapping)
+
+
+def alloc_registered_host_cpu_tensor(
+    size: int | Sequence[int], dtype: torch.dtype
+) -> torch.Tensor | None:
+    """Allocate a zeroed CPU tensor backed by `cudaHostRegister` on SM110.
+
+    Per the CUDA for Tegra application note (cf. `host_pinned_kv.py`), memory
+    from `cudaHostAlloc` (`pin_memory=True`) is uncached in the iGPU L2 cache,
+    whereas `cudaHostRegister` memory is L2-cached with full CPU coherency.
+    Returns None on non-SM110 platforms or if registration fails so callers
+    can fall back to `pin_memory=True`.
+    """
+    if not (
+        current_platform.is_cuda()
+        and torch.cuda.is_initialized()
+        and current_platform.is_device_capability(110)
+    ):
+        return None
+    shape = (size,) if isinstance(size, int) else tuple(size)
+    numel = 1
+    for dim in shape:
+        numel *= dim
+    nbytes = numel * dtype.itemsize
+    if nbytes == 0:
+        return None
+    page_size = mmap.PAGESIZE
+    alloc_bytes = ((nbytes + page_size - 1) // page_size) * page_size
+    try:
+        mapping = mmap.mmap(
+            -1, alloc_bytes, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        )
+        mapping.madvise(mmap.MADV_DONTFORK)
+        exclude_from_core_dump(mapping)
+        owner = np.frombuffer(mapping, dtype=np.uint8)
+        ptr = owner.ctypes.data
+        err = register_host_range(ptr, alloc_bytes)
+    except (AssertionError, AttributeError, OSError, RuntimeError) as exc:
+        logger.debug("UMA host buffer registration unavailable: %s", exc)
+        return None
+    if err != 0:
+        logger.debug(
+            "cudaHostRegister of UMA buffer failed (%s); falling back to pin_memory.",
+            host_error_text(err),
+        )
+        # Do not call mapping.close() while `owner` holds an exported buffer;
+        # dropping both references unmaps cleanly via refcounting.
+        return None
+    finalizer = weakref.finalize(owner, _unregister_registered_mmap, mapping, ptr)
+    finalizer.atexit = False  # type: ignore[misc]
+    buf = torch.from_numpy(owner[:nbytes])
+    if not buf.is_pinned():
+        logger.debug("CUDA did not pin registered UMA buffer; using pin_memory.")
+        return None
+    return buf.view(dtype).view(shape)
