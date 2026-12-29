@@ -259,6 +259,7 @@ def test_pinned_ple_u32_dispatch_matches_u8_for_fp8_and_bf16_sm110():
     )
     from vllm.triton_utils import triton
 
+    torch.cuda.init()
     rng = random.Random(2026)
     torch.manual_seed(7)
     for dtype, method in (
@@ -274,7 +275,12 @@ def test_pinned_ple_u32_dispatch_matches_u8_for_fp8_and_bf16_sm110():
 
             host_tbl = _registered_host_table(local_vocab, emb_dim, dtype)
             assert host_tbl is not None and host_tbl.is_pinned()
-            raw = torch.randint(0, 256, (local_vocab, emb_dim * dtype.itemsize), dtype=torch.uint8)
+            raw = torch.randint(
+                0,
+                256,
+                (local_vocab, emb_dim * dtype.itemsize),
+                dtype=torch.uint8,
+            )
             host_tbl.view(torch.uint8).reshape(local_vocab, -1).copy_(raw)
             uva_w = current_platform.get_accelerator_view_from_cpu_tensor(host_tbl)
 
