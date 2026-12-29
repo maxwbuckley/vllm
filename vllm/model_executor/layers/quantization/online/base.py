@@ -581,7 +581,12 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 target_pattern,
             )
             assert issubclass(quant_method_cls, (OnlineMoEMethodBase, OnlineLinearBase))
-            default = getattr(quant_method_cls, "activation_quant_key", None)
+            default_fn = getattr(quant_method_cls, "default_activation_quant_key", None)
+            default = (
+                default_fn()
+                if callable(default_fn)
+                else getattr(quant_method_cls, "activation_quant_key", None)
+            )
             if envs.VLLM_RELOAD_MODE == "direct":
                 method = checkpoint_method(layer, quant_spec, default)
                 if method is None:

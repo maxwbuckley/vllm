@@ -139,8 +139,26 @@ Quantizing the `3.85 GB` of unquantized BF16 target projections at load time via
 
 ---
 
-## 6. Next Steps
-1. Record Run 4 (`quant_nvfp4_dense_fp8lm_mtp5` — W4A16 Marlin NVFP4 on all 160 dense linears + FP8 `lm_head`) speed & PPL results from `gpuq` job `187`.
-2. Fix `mtp.py` so `mtp.layers.0.mlp.experts` (and optionally its linears) quantize cleanly to NVFP4/FP8 instead of falling back to BF16 `TritonExperts`, then re-sweep `k = 5, 7, 10`!
-3. Test `--kv-cache-dtype fp8` and `--kv-cache-dtype nvfp4` (Triton split-K) for long-context capacity & speed.
-4. Commit and push every verified step to `maxwbuckley/vllm` (`thor/qwen4-sm110-opts`).
+## 6. Rust Frontend (`vllm-rs`) + Marlin W4A16 NVFP4 MTP Drafter (`gpuq` jobs `189`, `194`)
+
+With `VLLM_USE_RUST_FRONTEND=1` (now the default on CUDA SM110 in `frontend_selection.py`) and `Nvfp4OnlineMoEMethod` routing CUDA SM110 to weight-only W4A16 `MarlinExperts` (retiring unused input scales), `model.layers.[0].mlp.experts.routed_experts` loads directly on **`MarlinExperts [w=nvfp4, a=none]`** alongside the 40 target MoE layers:
+
+| Metric (`c=1`, Lossless BF16 Target, MTP `k=5`, Rust Frontend) | Triton Emulation NVFP4 Draft | Triton FP8 Draft | **Marlin W4A16 NVFP4 Draft** |
+|---|---:|---:|---:|
+| GPU model weights | 23.27 GiB | 23.56 GiB | **23.27 GiB** (-1.07 GiB vs BF16 draft) |
+| `chat_short_nothink` TTFT | 1,578 ms | 1,083 ms | **287.1 ms (5.5× faster, no JIT stall)** |
+| `code_1k_cold` TTFT / Decode | 1,956 ms / 54.3 t/s | 1,458 ms / 62.1 t/s | **470.5 ms / 80.9 t/s** |
+| `code_4k_cold` Decode | 76.9 t/s | 62.3 t/s | **94.6 t/s** |
+| `repo_16k_cached` TTFT / Decode | 236.4 ms / 73.8 t/s | 212.1 ms / 80.3 t/s | **200.9 ms / 78.4 t/s** |
+| `repo_32k_cold` TTFT / Decode | 5,920 ms / 87.8 t/s | 5,900 ms / 98.2 t/s | **5,897 ms / 90.6 t/s** |
+| `repo_32k_cached` TTFT / Decode | 272.5 ms / 82.3 t/s | 274.8 ms / 82.8 t/s | **266.8 ms / 96.9 t/s** |
+| Steady step ITL (`p50`) | 41.1–42.7 ms | 39.4–41.1 ms | **39.6–40.5 ms** |
+
+*Note: When combining online target `lm_head: fp8_per_channel` with MTP, omit `"draft_lm_head_quantization": "nvfp4"` so the drafter shares the target's already-quantized FP8 `lm_head`.*
+
+---
+
+## 7. Next Wave: ARM64 & Unified Memory (UMA) Optimizations
+1. **PLE/Engram `cpu_offload=False` vs THP + vectorized lookup on Thor UMA:** Default `engram_config.cpu_offload=True` maps the 20.5 GiB FP8 PLE table via 4 KB `mmap`+`cudaHostRegister` without `MADV_HUGEPAGE`, runs a byte-wise `uint8` Triton copy kernel (`5.5%` decode / `8.8%` 2k prefill), and inserts `@eager_break_during_capture` graph breaks — while saving zero physical RAM on Thor's unified 122.8 GiB LPDDR5X pool. Benchmark `cpu_offload=False` (`Qwen4ExpPLEDeviceEmbedding`) and fix THP + vectorized loads for `cpu_offload=True`.
+2. **Host-pinned L2 caching & UMA copy elimination:** Audit `UvaBuffer` / `CpuGpuBuffer` (`cudaHostAlloc` is uncached in GPU L2 on Tegra/Thor vs `cudaHostRegister` + THP) and per-step H2D/D2H copies in `qsa_metadata.py` and `model_runner.py`.
+3. **FP8 dense+`lm_head` + Marlin NVFP4 MTP drafter (`k=5, 7`) + KV cache quantization (`fp8` / `nvfp4`)** benchmarks and native `sm_110a` wheel build from `maxwbuckley/vllm:main`.

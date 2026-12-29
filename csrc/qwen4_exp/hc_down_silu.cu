@@ -409,8 +409,9 @@ __global__ void __launch_bounds__(Cfg::kThreads, 1)
                         nv_bfloat16* __restrict__ lowrank,
                         nv_bfloat16* __restrict__ inj_out, int M,
                         bool xn_fits_l2) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1200
-  // SM100 family: 10.x and SM110 (Thor) share the tcgen05/TMEM model this
+#if defined(__CUDA_ARCH__) && \
+    ((__CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < 1100) || __CUDA_ARCH__ == 1100)
+  // SM100 family (10.x) and SM110 (Thor) share the tcgen05/TMEM model this
   // kernel is built on; SM120/121 do not, and take other paths from Python.
   constexpr int BM = Cfg::BM, BN = Cfg::BN, BK = Cfg::BK;
   constexpr int SPLITK = Cfg::SPLITK, STAGES = Cfg::STAGES;

@@ -32,6 +32,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
     VocabParallelEmbedding,
 )
 from vllm.model_executor.model_loader.utils import configure_quant_config
+from vllm.platforms import current_platform
 from vllm.model_executor.models.interfaces import (
     SupportsHCSP,
     SupportsPP,
@@ -137,12 +138,17 @@ def _make_draft_vllm_config(
 
     draft_quant_config = get_draft_quant_config(vllm_config)
 
-    # When a mixed-precision checkpoint leaves mtp.* unquantized (BF16) and the
-    # user explicitly requests an online scheme in speculative_config.quantization
-    # (e.g. "nvfp4_per_token" or "fp8_per_channel"), quantize the MTP drafter
-    # online while keeping HyperConnection, router gates, and shared embeddings
-    # in BF16.
-    if speculative_config.quantization is not None and draft_quant_config is not None:
+    # On Jetson AGX Thor (CUDA SM110), when a mixed-precision checkpoint
+    # excludes the entire MTP drafter (leaving mtp.* in BF16 with no serialized
+    # MTP quantized layers) and the user requests a validated online scheme in
+    # speculative_config.quantization, quantize the MTP drafter online while
+    # keeping HyperConnection, router gates, and shared embeddings in BF16.
+    if (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(110)
+        and speculative_config.quantization in ("nvfp4_per_token", "fp8_per_channel")
+        and draft_quant_config is not None
+    ):
         from copy import deepcopy
 
         from vllm.config.quantization import _ONLINE_SHORTHANDS
@@ -151,9 +157,15 @@ def _make_draft_vllm_config(
         )
 
         exclude_mods = getattr(draft_quant_config, "exclude_modules", None) or ()
-        if speculative_config.quantization in _ONLINE_SHORTHANDS and any(
-            m == "mtp*" or m.startswith("mtp.") for m in exclude_mods
-        ):
+        quantized_layers = getattr(draft_quant_config, "quantized_layers", None) or {}
+        whole_mtp_excluded = any(
+            m in ("mtp*", "mtp.*", "*mtp*", "model.mtp*") for m in exclude_mods
+        )
+        has_serialized_mtp = any(
+            k == "mtp" or k.startswith("mtp.") or ".mtp." in k
+            for k in quantized_layers
+        )
+        if whole_mtp_excluded and not has_serialized_mtp:
             base_args = deepcopy(_ONLINE_SHORTHANDS[speculative_config.quantization])
             base_args.ignore = list(base_args.ignore) + [
                 "*hyper_connection*",

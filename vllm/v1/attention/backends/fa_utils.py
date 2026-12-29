@@ -255,7 +255,12 @@ def flash_attn_supports_kv_cache_dtype(
         and head_size_v in (None, head_size)
     )
     return (sm90_fp8_kv_supported and is_sm90) or (
-        fa_version == 4 and current_platform.is_device_capability_family(100)
+        fa_version == 4
+        and current_platform.is_cuda()
+        and (
+            current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability(110)
+        )
     )
 
 

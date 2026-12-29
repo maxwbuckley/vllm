@@ -14,6 +14,7 @@ import os
 import subprocess
 from dataclasses import dataclass
 from inspect import getattr_static
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from packaging.utils import canonicalize_name
@@ -171,10 +172,22 @@ def python_only_feature(args: argparse.Namespace, facts: ModelFacts) -> str | No
 
 
 def _is_thor_sm110() -> bool:
-    """True only on NVIDIA Jetson AGX Thor (CUDA SM110)."""
+    """True only on NVIDIA Jetson AGX Thor (CUDA SM110) without initializing CUDA."""
     from vllm.platforms import current_platform
+    from vllm.platforms.cuda import NvmlCudaPlatform
 
-    return current_platform.is_cuda() and current_platform.is_device_capability(110)
+    if not current_platform.is_cuda():
+        return False
+    if isinstance(current_platform, NvmlCudaPlatform):
+        return current_platform.is_device_capability(110)
+    # Non-NVML CUDA (e.g., Jetson Tegra without NVML): inspect device-tree
+    # compatible string so we never trigger torch.cuda._lazy_init() before
+    # worker spawn/fork.
+    try:
+        compatible = Path("/proc/device-tree/compatible").read_bytes()
+    except OSError:
+        return False
+    return b"nvidia,tegra264" in compatible
 
 
 def outside_rollout_scope(args: argparse.Namespace, facts: ModelFacts) -> str | None:

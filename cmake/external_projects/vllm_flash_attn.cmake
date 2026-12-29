@@ -115,11 +115,11 @@ else()
       # descale tensors; widen the remaining FP8 assertion to accept SM110.
       string(REPLACE
         \"assert arch // 10 == 10 or native_fp8,\"
-        \"assert arch // 10 in [10, 11] or native_fp8,\"
+        \"assert arch // 10 == 10 or arch == 110 or native_fp8,\"
         FILE_CONTENTS \"\${FILE_CONTENTS}\")
       string(REPLACE
         \"assert arch // 10 == 10, \\\"FP8 is only supported on SM100\"
-        \"assert arch // 10 in [10, 11], \\\"FP8 is supported on SM100/SM110\"
+        \"assert arch // 10 == 10 or arch == 110, \\\"FP8 is supported on SM100/SM110\"
         FILE_CONTENTS \"\${FILE_CONTENTS}\")
       file(WRITE \${DST_FILE} \"\${FILE_CONTENTS}\")
     endforeach()

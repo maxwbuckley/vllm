@@ -5,6 +5,7 @@ import torch
 from torch.nn import Module
 
 from vllm._custom_ops import scaled_fp4_quant
+from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
@@ -49,6 +50,12 @@ from vllm.platforms import current_platform
 
 FLOAT8_E4M3_MAX = torch.finfo(torch.float8_e4m3fn).max
 NVFP4_BLOCK_SIZE = 16
+logger = init_logger(__name__)
+
+
+def _is_cuda_sm110() -> bool:
+    """True only on NVIDIA CUDA SM110 (Thor), excluding ROCm gfx110x."""
+    return current_platform.is_cuda() and current_platform.is_device_capability(110)
 
 
 def _quantize_nvfp4(
@@ -234,14 +241,24 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
 
     activation_quant_key = kNvfp4DynamicToken
 
+    @classmethod
+    def default_activation_quant_key(cls) -> QuantKey | None:
+        if _is_cuda_sm110():
+            return None
+        return cls.activation_quant_key
+
     def __init__(
         self,
         *,
         moe: FusedMoEConfig,
     ):
+        is_sm110 = _is_cuda_sm110()
         if not (
-            current_platform.is_device_capability_family(100)
-            or current_platform.is_device_capability(110)
+            (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability_family(100)
+            )
+            or is_sm110
             or current_platform.is_rocm()
         ):
             raise ValueError(
@@ -249,11 +266,16 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
                 "(SM100/SM110) or ROCm GPU."
             )
         super().__init__(moe)
-        # SM110 (Jetson AGX Thor) has no W4A4 NVFP4 MoE backend yet; use W4A16
-        # MarlinExperts (matching checkpoint-quantized ModelOpt NVFP4 MoE)
-        # rather than slow Triton emulation.
-        if current_platform.is_device_capability(110):
+        # CUDA SM110 (Jetson AGX Thor) has no W4A4 NVFP4 MoE backend yet; use
+        # weight-only W4A16 (MarlinExperts, matching checkpoint-quantized
+        # ModelOpt NVFP4 MoE) rather than slow Triton emulation.
+        if is_sm110:
             self.activation_quant_key = None
+            logger.info_once(
+                "Online nvfp4_per_token MoE on SM110 uses weight-only W4A16 "
+                "(unquantized activations) to select MarlinExperts instead of "
+                "Triton emulation."
+            )
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
             config=self.moe,
             weight_key=kNvfp4Static,

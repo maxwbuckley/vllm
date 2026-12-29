@@ -904,9 +904,17 @@ class Qwen4ExpForCausalLM(
         if self.model_config.dtype == torch.bfloat16:
             # Precompile the fused HC down+SiLU kernels for every CUDA-graph
             # capture size in the fused dispatch range, so no CuTe-DSL JIT
-            # happens during graph capture.
+            # happens during graph capture. On SM110 (Thor), CuTe hc_down_silu
+            # is only dispatched for M <= SM110_CUTEDSL_DOWN_MAX_M.
+            from .ops.hc import SM110_CUTEDSL_DOWN_MAX_M, is_cuda_sm110
+
+            capture_sizes = vllm_config.compilation_config.cudagraph_capture_sizes or ()
+            if is_cuda_sm110():
+                capture_sizes = tuple(
+                    m for m in capture_sizes if m <= SM110_CUTEDSL_DOWN_MAX_M
+                )
             request_hc_down_silu_warmup(
-                vllm_config.compilation_config.cudagraph_capture_sizes or (),
+                capture_sizes,
                 self.config.hc_lowrank,
                 self.config.hc_count,
                 self.config.hidden_size * self.config.hc_count,

@@ -220,11 +220,17 @@ SM110_DOWN_MIN_M: dict[tuple[int, int], int] = {
 SM110_CUTEDSL_DOWN_MAX_M: int = 2
 
 
+def is_cuda_sm110() -> bool:
+    """True only on NVIDIA Jetson AGX Thor (CUDA SM110, excluding ROCm gfx110x)."""
+    return current_platform.is_cuda() and current_platform.is_device_capability(110)
+
+
 def _is_tcgen05_arch() -> bool:
     """SM100 family (10.x) and SM110 (Jetson AGX Thor) share tcgen05/TMEM."""
-    return current_platform.is_device_capability_family(
-        100
-    ) or current_platform.is_device_capability(110)
+    return current_platform.is_cuda() and (
+        current_platform.is_device_capability_family(100)
+        or current_platform.is_device_capability(110)
+    )
 
 
 def hc_down_silu_sm100_supported(
