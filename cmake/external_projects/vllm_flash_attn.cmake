@@ -2,7 +2,11 @@
 # arches in the CMake syntax (75-real, 89-virtual, etc), since we clear the
 # arches in the CUDA case (and instead set the gencodes on a per file basis)
 # we need to manually set VLLM_GPU_ARCHES here.
+# Check before FetchContent_MakeAvailable (vllm-flash-attn overwrites helper
+# functions) whether any requested CUDA arch actually supports FA3 (SM90).
+set(_VLLM_FA3_ARCHS "")
 if(VLLM_GPU_LANG STREQUAL "CUDA")
+  cuda_archs_for_compiler(_VLLM_FA3_ARCHS "${CUDA_ARCHS}" 9.0a)
   foreach(_ARCH ${CUDA_ARCHS})
     string(REPLACE "." "" _ARCH "${_ARCH}")
     list(APPEND VLLM_GPU_ARCHES "${_ARCH}-real")
@@ -56,6 +60,19 @@ install(CODE "set(CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}/vllm/\")" ALL_
 # Fetch the vllm-flash-attn library
 FetchContent_MakeAvailable(vllm-flash-attn)
 message(STATUS "vllm-flash-attn is available at ${vllm-flash-attn_SOURCE_DIR}")
+
+# Upstream vllm-flash-attn still defines _vllm_fa3_C with all 194 Hopper TUs
+# and empty gencode flags even when SM90 is not targeted. Exclude it from ALL
+# and mark VLLM_FA3_BUILT=OFF so setup.py skips building/installing it.
+if(VLLM_GPU_LANG STREQUAL "CUDA" AND NOT _VLLM_FA3_ARCHS)
+  if(TARGET _vllm_fa3_C)
+    message(STATUS "Excluding _vllm_fa3_C from build: no SM90 arch in ${CUDA_ARCHS}")
+    set_target_properties(_vllm_fa3_C PROPERTIES EXCLUDE_FROM_ALL TRUE)
+  endif()
+  set(VLLM_FA3_BUILT OFF CACHE INTERNAL "")
+else()
+  set(VLLM_FA3_BUILT ON CACHE INTERNAL "")
+endif()
 
 # Restore the install prefix after FA's install rules
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${OLD_CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)

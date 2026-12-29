@@ -1,3 +1,5 @@
+#pragma once
+
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
@@ -350,18 +352,6 @@ void invokeFp32RouterGemm(float* output, InputT const* mat_a,
   INSTANTIATE(T, 31, E, H)       \
   INSTANTIATE(T, 32, E, H)
 
-INSTANTIATE_ALL(float, 256, 3072)
-INSTANTIATE_ALL(__nv_bfloat16, 256, 3072)
-INSTANTIATE_ALL(float, 128, 6144)
-INSTANTIATE_ALL(__nv_bfloat16, 128, 6144)
-
-INSTANTIATE_ALL(float, 256, 5120)
-INSTANTIATE_ALL(__nv_bfloat16, 256, 5120)
-
-INSTANTIATE_ALL(float, 352, 4096)
-INSTANTIATE_ALL(__nv_bfloat16, 352, 4096)
-INSTANTIATE_ALL(float, 256, 8192)
-INSTANTIATE_ALL(__nv_bfloat16, 256, 8192)
 
 #define INSTANTIATE_LARGE(T, E, H) \
   INSTANTIATE(T, 33, E, H)         \
@@ -381,10 +371,3 @@ INSTANTIATE_ALL(__nv_bfloat16, 256, 8192)
   INSTANTIATE(T, 47, E, H)         \
   INSTANTIATE(T, 48, E, H)
 
-INSTANTIATE_LARGE(float, 256, 5120)
-INSTANTIATE_LARGE(__nv_bfloat16, 256, 5120)
-
-#undef INSTANTIATE_LARGE
-
-#undef INSTANTIATE_ALL
-#undef INSTANTIATE

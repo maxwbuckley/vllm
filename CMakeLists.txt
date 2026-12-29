@@ -398,6 +398,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     "csrc/sampler.cu"
     "csrc/attention/dsa/topk/top_k_per_row.cu"
     "csrc/attention/dsa/topk/topk.cu"
+    "csrc/attention/dsa/topk/topk_512_f32.cu"
+    "csrc/attention/dsa/topk/topk_512_bf16.cu"
+    "csrc/attention/dsa/topk/topk_1024_f32.cu"
+    "csrc/attention/dsa/topk/topk_1024_bf16.cu"
+    "csrc/attention/dsa/topk/topk_2048_f32.cu"
+    "csrc/attention/dsa/topk/topk_2048_bf16.cu"
     "csrc/cache_kernels.cu"
     "csrc/cache_kernels_fused.cu"
     "csrc/custom_all_gather_reduce_scatter.cu"
@@ -426,7 +432,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
   if(VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
-      "csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"
+      "csrc/fused_minimax_m3_qknorm_rope_kv_insert_api.cu"
+      "csrc/fused_minimax_m3_qknorm_rope_kv_insert_fp16_auto.cu"
+      "csrc/fused_minimax_m3_qknorm_rope_kv_insert_fp16_fp8e4m3.cu"
+      "csrc/fused_minimax_m3_qknorm_rope_kv_insert_bf16_auto.cu"
+      "csrc/fused_minimax_m3_qknorm_rope_kv_insert_bf16_fp8e4m3.cu"
+      "csrc/fused_minimax_m3_dspark_context_kv.cu"
       "csrc/rocm/quickreduce/torch_bindings.cpp"
       "csrc/rocm/quickreduce/custom_quickreduce.cu")
   endif()
@@ -435,6 +446,12 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     list(APPEND VLLM_STABLE_EXT_SRC
       "csrc/moe/moe_wna16.cu"
       "csrc/moe/grouped_topk_kernels.cu"
+      "csrc/moe/grouped_topk_f32_sigmoid.cu"
+      "csrc/moe/grouped_topk_f32_none.cu"
+      "csrc/moe/grouped_topk_f16_sigmoid.cu"
+      "csrc/moe/grouped_topk_f16_none.cu"
+      "csrc/moe/grouped_topk_bf16_sigmoid.cu"
+      "csrc/moe/grouped_topk_bf16_none.cu"
       "csrc/moe/fused_globalize_align_block_size.cu"
       "csrc/moe/permute_unpermute_kernels/moe_permute_unpermute_kernel.cu"
       "csrc/moe/moe_permute_unpermute_op.cu"
@@ -481,10 +498,22 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       CUDA_ARCHS "${CUDA_ARCHS}")
 
     # NVFP4 conversion uses family-specific instructions on SM10x/11x.
+    # Instantiated one unit per (scalar_t, kv_cache_dtype) variant so Ninja
+    # compiles them in parallel instead of serializing on a single unit.
     optional_cuda_sources(minimax_m3_fused
       ARCHS ALL
       PREFER_ARCHS ${SM100_ARCHS}
-      SRCS "csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu"
+      SRCS
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_api.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_fp16_auto.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_fp16_fp8e4m3.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_fp16_fp8e5m2.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_fp16_nvfp4.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_bf16_auto.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_bf16_fp8e4m3.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_bf16_fp8e5m2.cu"
+        "csrc/fused_minimax_m3_qknorm_rope_kv_insert_bf16_nvfp4.cu"
+        "csrc/fused_minimax_m3_dspark_context_kv.cu"
     )
 
     # The packed f32x2 path needs an sm_103a image (see GDN_HAS_F32X2).
@@ -516,35 +545,50 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
 
     # Marlin is also built for 9.0, since Machete does not support all of its
     # group sizes and shapes.
+    set(VLLM_MARLIN_DTYPES "" CACHE STRING
+      "Optional comma/semicolon-separated Marlin dtype filter (e.g. bfloat16:fe2m1f,bfloat16:fe4m3fn, or 'none' to skip Marlin)")
+    string(TOLOWER "${VLLM_MARLIN_DTYPES}" _MARLIN_DTYPES_LOWER)
     cuda_archs_for_compiler(MARLIN_OTHER_ARCHS "${CUDA_ARCHS}" ${MARLIN_ARCHS})
-    if(MARLIN_OTHER_ARCHS)
+    if(MARLIN_OTHER_ARCHS AND NOT _MARLIN_DTYPES_LOWER STREQUAL "none")
       # Sources are generated for preselected input type pairs and schedules.
       list(JOIN CUDA_ARCHS "," CUDA_ARCHS_STR)
+      set(_MARLIN_GEN_EXTRA_ARGS)
+      if(VLLM_MARLIN_DTYPES)
+        string(REPLACE ";" "," _MARLIN_DTYPES_CSV "${VLLM_MARLIN_DTYPES}")
+        list(APPEND _MARLIN_GEN_EXTRA_ARGS "--dtypes=${_MARLIN_DTYPES_CSV}")
+        message(STATUS "Filtering Marlin kernels to dtypes: ${_MARLIN_DTYPES_CSV}")
+      endif()
       generate_cuda_sources(marlin
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
-        ARGS ${CUDA_ARCHS_STR})
+        ARGS ${CUDA_ARCHS_STR} ${_MARLIN_GEN_EXTRA_ARGS})
       set(MARLIN_COMPILE_OPTIONS "-static-global-template-stub=false")
       file(GLOB MARLIN_FP16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_float16.cu")
-      optional_cuda_sources(marlin_fp16
-        ARCHS 8.0+PTX
-        SRCS ${MARLIN_FP16_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
+      if(MARLIN_FP16_SRCS)
+        optional_cuda_sources(marlin_fp16
+          ARCHS 8.0+PTX
+          SRCS ${MARLIN_FP16_SRCS}
+          COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+        )
+      endif()
       # BF16 output needs 9.0 for the bf16 atomicAdd PTX.
       file(GLOB MARLIN_BF16_SRCS
         "csrc/quantization/marlin/sm80_kernel_*_bfloat16.cu")
-      optional_cuda_sources(marlin_bf16
-        ARCHS ${SM80_SM90_ARCHS}
-        SRCS ${MARLIN_BF16_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
+      if(MARLIN_BF16_SRCS)
+        optional_cuda_sources(marlin_bf16
+          ARCHS ${SM80_SM90_ARCHS}
+          SRCS ${MARLIN_BF16_SRCS}
+          COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+        )
+      endif()
       file(GLOB MARLIN_SM75_SRCS "csrc/quantization/marlin/sm75_kernel_*.cu")
-      optional_cuda_sources(marlin_sm75
-        ARCHS 7.5
-        SRCS ${MARLIN_SM75_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
+      if(MARLIN_SM75_SRCS)
+        optional_cuda_sources(marlin_sm75
+          ARCHS 7.5
+          SRCS ${MARLIN_SM75_SRCS}
+          COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+        )
+      endif()
       optional_cuda_sources(marlin
         ARCHS ${MARLIN_ARCHS}
         SRCS
@@ -557,27 +601,32 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       generate_cuda_sources(moe_marlin
         "${CMAKE_CURRENT_SOURCE_DIR}/csrc/quantization/marlin/generate_kernels.py"
         ARGS ${CUDA_ARCHS_STR}
-          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16")
+          "${CMAKE_CURRENT_SOURCE_DIR}/csrc/moe/marlin_moe_wna16"
+          ${_MARLIN_GEN_EXTRA_ARGS})
       file(GLOB MARLIN_MOE_SRCS "csrc/moe/marlin_moe_wna16/sm80_kernel_*.cu")
-      optional_cuda_sources(marlin_moe
-        ARCHS 8.0+PTX
-        SRCS ${MARLIN_MOE_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
+      if(MARLIN_MOE_SRCS)
+        optional_cuda_sources(marlin_moe
+          ARCHS 8.0+PTX
+          SRCS ${MARLIN_MOE_SRCS}
+          COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+        )
+      endif()
       file(GLOB MARLIN_MOE_SM75_SRCS "csrc/moe/marlin_moe_wna16/sm75_kernel_*.cu")
-      optional_cuda_sources(marlin_moe_sm75
-        ARCHS 7.5
-        SRCS ${MARLIN_MOE_SM75_SRCS}
-        COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
-      )
+      if(MARLIN_MOE_SM75_SRCS)
+        optional_cuda_sources(marlin_moe_sm75
+          ARCHS 7.5
+          SRCS ${MARLIN_MOE_SM75_SRCS}
+          COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
+        )
+      endif()
       optional_cuda_sources(marlin_moe_ops
         ARCHS ${MARLIN_ARCHS}
         SRCS "csrc/moe/marlin_moe_wna16/ops.cu"
         COMPILE_OPTIONS ${MARLIN_COMPILE_OPTIONS}
       )
     else()
-      message(STATUS "Not building Marlin kernels: no supported archs in "
-                     "${CUDA_ARCHS}")
+      message(STATUS "Not building Marlin kernels (VLLM_MARLIN_DTYPES='${VLLM_MARLIN_DTYPES}', "
+                     "archs='${CUDA_ARCHS}')")
     endif()
 
   optional_cuda_sources(dsv3_fused_a_gemm
@@ -585,10 +634,16 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS "csrc/dsv3_fused_a_gemm.cu"
   )
 
-  # FP32 router GEMM (H=3072, E=256, M<=32).
+  # FP32 router GEMM, split one unit per (num_experts, hidden_dim) shape.
   optional_cuda_sources(fp32_router_gemm
     ARCHS ${SM90_PLUS_ARCHS}
-    SRCS "csrc/fp32_router_gemm_entry.cu" "csrc/fp32_router_gemm.cu"
+    SRCS
+      "csrc/fp32_router_gemm_entry.cu"
+      "csrc/fp32_router_gemm_e256_h3072.cu"
+      "csrc/fp32_router_gemm_e128_h6144.cu"
+      "csrc/fp32_router_gemm_e256_h5120.cu"
+      "csrc/fp32_router_gemm_e352_h4096.cu"
+      "csrc/fp32_router_gemm_e256_h8192.cu"
   )
 
   # iHC boundary (mma.sync BF16).
@@ -617,6 +672,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm120.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8_nobias.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm120_fp8_bias.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm120_fp8.cu"
     DEFINES ENABLE_SCALED_MM_SM120=1
   )
@@ -626,6 +683,8 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     SRCS
       "csrc/quantization/w8a8/cutlass/scaled_mm_c3x_sm100.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8_nobias.cu"
+      "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_sm100_fp8_bias.cu"
       "csrc/quantization/w8a8/cutlass/c3x/scaled_mm_blockwise_sm100_fp8.cu"
     DEFINES ENABLE_SCALED_MM_SM100=1
   )
@@ -1225,6 +1284,16 @@ if (VLLM_GPU_LANG STREQUAL "CUDA")
     include(cmake/external_projects/flashkda.cmake)
     include(cmake/external_projects/tml_fa4.cmake)
 
-    # vllm-flash-attn should be last as it overwrites some CMake functions
-    include(cmake/external_projects/vllm_flash_attn.cmake)
+    option(VLLM_BUILD_FLASH_ATTN
+      "Build bundled vllm-flash-attn extensions (FA2/FA3/FA4)" ON)
+    if(VLLM_BUILD_FLASH_ATTN)
+        # vllm-flash-attn should be last as it overwrites some CMake functions
+        include(cmake/external_projects/vllm_flash_attn.cmake)
+    else()
+        message(STATUS "Skipping vllm-flash-attn (VLLM_BUILD_FLASH_ATTN=OFF)")
+        set(VLLM_FA3_BUILT OFF CACHE INTERNAL "")
+        add_custom_target(_vllm_fa2_C)
+        add_custom_target(_vllm_fa3_C)
+        add_custom_target(_vllm_fa4_cutedsl_C)
+    endif()
 endif ()

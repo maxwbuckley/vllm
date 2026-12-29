@@ -771,8 +771,24 @@ void fused_muse_spark_qknorm_rope_kv_insert_typed(VLLM_MUSE_SPARK_ENTRY_SIG) {
   VLLM_STABLE_DISPATCH_HALF_TYPES(
       qkv.scalar_type(), "fused_muse_spark_qknorm_rope_kv_insert", [&] {
         using st = scalar_t;
-        DISPATCH_BY_KV_CACHE_DTYPE(qkv.scalar_type(), kv_cache_dtype,
-                                   CALL_FUSED_MUSE_SPARK);
+        using auto_cache_t =
+            std::conditional_t<std::is_same_v<st, c10::BFloat16>, __nv_bfloat16,
+                               uint16_t>;
+        if (kv_dt == vllm::Fp8KVCacheDataType::kAuto) {
+          CALL_FUSED_MUSE_SPARK(st, auto_cache_t,
+                                vllm::Fp8KVCacheDataType::kAuto);
+        } else if (kv_dt == vllm::Fp8KVCacheDataType::kFp8E4M3) {
+          CALL_FUSED_MUSE_SPARK(st, uint8_t,
+                                vllm::Fp8KVCacheDataType::kFp8E4M3);
+#ifndef USE_ROCM
+        } else if (kv_dt == vllm::Fp8KVCacheDataType::kFp8E5M2) {
+          CALL_FUSED_MUSE_SPARK(st, uint8_t,
+                                vllm::Fp8KVCacheDataType::kFp8E5M2);
+#endif
+        } else {
+          STD_TORCH_CHECK(false, "Unsupported data type of kv cache: ",
+                          kv_cache_dtype);
+        }
       });
 }
 
