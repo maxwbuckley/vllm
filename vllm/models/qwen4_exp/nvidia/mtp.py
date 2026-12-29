@@ -137,6 +137,34 @@ def _make_draft_vllm_config(
 
     draft_quant_config = get_draft_quant_config(vllm_config)
 
+    # When a mixed-precision checkpoint leaves mtp.* unquantized (BF16) and the
+    # user explicitly requests an online scheme in speculative_config.quantization
+    # (e.g. "nvfp4_per_token" or "fp8_per_channel"), quantize the MTP drafter
+    # online while keeping HyperConnection, router gates, and shared embeddings
+    # in BF16.
+    if speculative_config.quantization is not None and draft_quant_config is not None:
+        from copy import deepcopy
+
+        from vllm.config.quantization import _ONLINE_SHORTHANDS
+        from vllm.model_executor.layers.quantization.online.base import (
+            OnlineQuantizationConfig,
+        )
+
+        exclude_mods = getattr(draft_quant_config, "exclude_modules", None) or ()
+        if speculative_config.quantization in _ONLINE_SHORTHANDS and any(
+            m == "mtp*" or m.startswith("mtp.") for m in exclude_mods
+        ):
+            base_args = deepcopy(_ONLINE_SHORTHANDS[speculative_config.quantization])
+            base_args.ignore = list(base_args.ignore) + [
+                "*hyper_connection*",
+                "*mlp.gate",
+                "*shared_expert_gate",
+                "*indexer*",
+                "*embed_tokens*",
+                "lm_head",
+            ]
+            draft_quant_config = OnlineQuantizationConfig(base_args)
+
     # inject packed and ignored modules to the quantization config of draft model
     if draft_quant_config is not None:
         configure_quant_config(draft_quant_config, Qwen4ExpMTP)

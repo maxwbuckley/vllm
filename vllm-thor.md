@@ -128,9 +128,14 @@ Quantizing the `3.85 GB` of unquantized BF16 target projections at load time via
 | `baseline_v036_bf16` | None (stock `0.36.0`, no MTP) | 23.4 ms | 42.4 t/s | 42.4 t/s | 42.8 t/s | 6,015 ms | 3.0024 (ref) | 8/8* |
 | `sm110_kernels_mtp5` | None (SM110 kernels + MTP `k=5`) | 41.4 ms | 76.6 t/s | 83.8–105 t/s | 86.3 t/s | 5,911 ms | 3.0018 (-0.02%) | 8/8* |
 | **`quant_fp8_dense_mtp5`** | **`linear_attn` + `self_attn` + `shared_expert` + `lm_head` → `fp8_per_channel`** (`CutlassFp8LinearKernel`) | **38.4 ms** | **84.0 t/s** | **98.8 t/s** | **92.7 t/s** | **5,829 ms** | **3.0165 (+0.47%)** | **8/8** |
-| `quant_nvfp4_dense_fp8lm_mtp5` | `linear_attn` + `self_attn` + `shared_expert` → `nvfp4_weight_only` (Marlin W4A16) + `lm_head` → `fp8_per_channel` | *running* | *running* | *running* | *running* | *running* | *running* | *running* |
+| `quant_nvfp4_dense_fp8lm_mtp5` | `linear_attn` + `self_attn` + `shared_expert` → `nvfp4_weight_only` (Marlin W4A16) + `lm_head` → `fp8_per_channel` | **36.6 ms** | **87.4 t/s** | **90.1–99.4 t/s** | **97.0 t/s** | 7,449 ms | 3.0906 (+2.94%) | 7/8* |
 
-*\*Baseline ran with `max_tokens=160` before increasing eval limit to `320`.*
+*\*`quant_nvfp4_dense_fp8lm_mtp5` lowered GPU weights to `21.70 GiB` and hit `97.0–99.4 tok/s`, but Marlin W4A16 slowed 32k cold prefill (`5,829 → 7,449 ms`, +28%) and added `+2.94%` PPL. By contrast, online `fp8_per_channel` (`CutlassFp8LinearKernel`) improved **both** decode (`92.7–98.8 tok/s`) and 32k prefill (`5,829 ms`) at only **`+0.47%` PPL (`8/8` tasks)**.*
+
+### Key Finding: Fixing `mtp.py` Drafter Quantization + `VLLM_USE_RUST_FRONTEND=1`
+- Confirmed root cause of why `speculative_config.quantization` was ignored on `nvidia/Qwen4-35B-A3B-NVFP4`: `draft_model_config` inherited `modelopt_mixed` from `hf_quant_config.json`, whose `exclude_modules` includes `'mtp*'`, leaving `mtp.layers.0.mlp.experts` on slow unquantized BF16 `TritonExperts` (`fused_moe_kernel`).
+- Patched `vllm/models/qwen4_exp/nvidia/mtp.py` (`_make_draft_vllm_config`) to honor online `speculative_config.quantization` schemes (e.g. `nvfp4_per_token` → `MarlinExperts` NVFP4, or `fp8_per_channel`) whenever the checkpoint excludes `mtp*`, while keeping HyperConnection, router gates, and indexer in BF16.
+- Also enabling `VLLM_USE_RUST_FRONTEND=1` (bundled `vllm-rs`) to eliminate slow Python Qwen4 tokenization/detokenization/SSE overhead and reduce CPU DRAM contention on Thor's unified LPDDR5X bus.
 
 ---
 
