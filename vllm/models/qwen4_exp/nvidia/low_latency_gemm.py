@@ -1040,11 +1040,63 @@ QWEN4_EXP_SM89_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
 }
 
 
+# Tuned on NVIDIA Jetson AGX Thor (SM110, 20 SMs, LPDDR5X unified memory)
+# via L2-flushed (DRAM-cold) sweeps over Qwen4-35B-A3B BF16 linear shapes.
+QWEN4_EXP_SM110_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    (32, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, vector_width=4),
+    },
+    (64, 2048): {
+        1: SkinnyGemmConfig(1, 64, 2, k_unroll=2, vector_width=4),
+    },
+    (256, 2048): {
+        1: SkinnyGemmConfig(1, 32, 2, k_unroll=2, vector_width=4),
+    },
+    (1024, 2048): {
+        1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4),
+    },
+    (2048, 512): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (2048, 2048): {
+        1: SkinnyGemmConfig(1, 64, 1, k_unroll=2, vector_width=4),
+    },
+    (2048, 4096): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (4096, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (4608, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, vector_width=4),
+    },
+    (5248, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (6144, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (8192, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (9216, 2048): {
+        1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, vector_width=4),
+    },
+    (9856, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+    (12288, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=2, vector_width=4),
+    },
+}
+
+
 QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY: dict[
     tuple[int, int] | None, dict[tuple[int, int], dict[int, SkinnyGemmConfig]]
 ] = {
     (10, 3): QWEN4_EXP_SM103_GEMM_PLANS,
     (10, 0): QWEN4_EXP_SM100_GEMM_PLANS,
+    (11, 0): QWEN4_EXP_SM110_GEMM_PLANS,
     (9, 0): QWEN4_EXP_SM90_GEMM_PLANS,
     (8, 9): QWEN4_EXP_SM89_GEMM_PLANS,
     (8, 0): QWEN4_EXP_SM80_GEMM_PLANS,

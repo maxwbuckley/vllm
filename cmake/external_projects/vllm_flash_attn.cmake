@@ -110,6 +110,17 @@ else()
       file(MAKE_DIRECTORY \${DST_DIR})
       file(READ \${SRC_FILE} FILE_CONTENTS)
       string(REPLACE \"flash_attn.cute\" \"vllm.vllm_flash_attn.cute\" FILE_CONTENTS \"\${FILE_CONTENTS}\")
+      # SM110 (Jetson AGX Thor) shares the SM100 tcgen05 family. FA4 CuTe
+      # already routes arch // 10 in [10, 11] through the SM100 kernel and
+      # descale tensors; widen the remaining FP8 assertion to accept SM110.
+      string(REPLACE
+        \"assert arch // 10 == 10 or native_fp8,\"
+        \"assert arch // 10 == 10 or arch == 110 or native_fp8,\"
+        FILE_CONTENTS \"\${FILE_CONTENTS}\")
+      string(REPLACE
+        \"assert arch // 10 == 10, \\\"FP8 is only supported on SM100\"
+        \"assert arch // 10 == 10 or arch == 110, \\\"FP8 is supported on SM100/SM110\"
+        FILE_CONTENTS \"\${FILE_CONTENTS}\")
       file(WRITE \${DST_FILE} \"\${FILE_CONTENTS}\")
     endforeach()
   " COMPONENT _vllm_fa4_cutedsl_C)

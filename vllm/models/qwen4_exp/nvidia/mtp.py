@@ -52,6 +52,7 @@ from vllm.models.common.ops.sequence_parallel import (
     sp_padding_mask,
     sp_shard,
 )
+from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
 
 from ..common.hyperconnection import is_hc_sequence_parallel_enabled
@@ -136,6 +137,45 @@ def _make_draft_vllm_config(
         raise ValueError("speculative_config.draft_model_config must be set")
 
     draft_quant_config = get_draft_quant_config(vllm_config)
+
+    # On Jetson AGX Thor (CUDA SM110), when a mixed-precision checkpoint
+    # excludes the entire MTP drafter (leaving mtp.* in BF16 with no serialized
+    # MTP quantized layers) and the user requests a validated online scheme in
+    # speculative_config.quantization, quantize the MTP drafter online while
+    # keeping HyperConnection, router gates, and shared embeddings in BF16.
+    if (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(110)
+        and speculative_config.quantization in ("nvfp4_per_token", "fp8_per_channel")
+        and draft_quant_config is not None
+    ):
+        from copy import deepcopy
+
+        from vllm.config.quantization import _ONLINE_SHORTHANDS
+        from vllm.model_executor.layers.quantization.online.base import (
+            OnlineQuantizationConfig,
+        )
+
+        exclude_mods = getattr(draft_quant_config, "exclude_modules", None) or ()
+        quantized_layers = getattr(draft_quant_config, "quantized_layers", None) or {}
+        whole_mtp_excluded = any(
+            m in ("mtp*", "mtp.*", "*mtp*", "model.mtp*") for m in exclude_mods
+        )
+        has_serialized_mtp = any(
+            k == "mtp" or k.startswith("mtp.") or ".mtp." in k
+            for k in quantized_layers
+        )
+        if whole_mtp_excluded and not has_serialized_mtp:
+            base_args = deepcopy(_ONLINE_SHORTHANDS[speculative_config.quantization])
+            base_args.ignore = list(base_args.ignore) + [
+                "*hyper_connection*",
+                "*mlp.gate",
+                "*shared_expert_gate",
+                "*indexer*",
+                "*embed_tokens*",
+                "lm_head",
+            ]
+            draft_quant_config = OnlineQuantizationConfig(base_args)
 
     # inject packed and ignored modules to the quantization config of draft model
     if draft_quant_config is not None:
