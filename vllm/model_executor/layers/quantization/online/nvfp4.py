@@ -241,11 +241,12 @@ class Nvfp4OnlineMoEMethod(OnlineMoEMethodBase):
     ):
         if not (
             current_platform.is_device_capability_family(100)
+            or current_platform.is_device_capability(110)
             or current_platform.is_rocm()
         ):
             raise ValueError(
-                "nvfp4_per_token online quantization requires a Blackwell (SM100) "
-                "or ROCm GPU."
+                "nvfp4_per_token online quantization requires a Blackwell "
+                "(SM100/SM110) or ROCm GPU."
             )
         super().__init__(moe)
         self.nvfp4_backend, self.experts_cls = select_nvfp4_moe_backend(
