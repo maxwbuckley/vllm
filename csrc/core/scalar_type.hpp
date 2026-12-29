@@ -1,5 +1,6 @@
 #pragma once
 
+#include <bit>
 #include <cstdint>
 #include <string>
 #include <tuple>
@@ -216,14 +217,14 @@ class ScalarType {
     uint64_t double_raw =
         (max_mantissa << (52 - mantissa)) | (max_exponent_double << 52);
 
-    return *reinterpret_cast<double*>(&double_raw);
+    return std::bit_cast<double>(double_raw);
   }
 
   constexpr std::variant<int64_t, double> _raw_max() const {
     if (is_floating_point()) {
       return {_floating_point_max()};
     } else {
-      STD_TORCH_CHECK(size_bits() < 64 || size_bits() == 64 && is_signed(),
+      STD_TORCH_CHECK(size_bits() < 64 || (size_bits() == 64 && is_signed()),
                       "Cannot represent max as a int64_t");
       return {(int64_t(1) << mantissa) - 1};
     }
@@ -237,9 +238,9 @@ class ScalarType {
       constexpr uint64_t sign_bit_double = (uint64_t(1) << 63);
 
       double max = _floating_point_max();
-      uint64_t max_raw = *reinterpret_cast<uint64_t*>(&max);
+      uint64_t max_raw = std::bit_cast<uint64_t>(max);
       uint64_t min_raw = max_raw | sign_bit_double;
-      return {*reinterpret_cast<double*>(&min_raw)};
+      return {std::bit_cast<double>(min_raw)};
     } else {
       STD_TORCH_CHECK(!is_signed() || size_bits() <= 64,
                       "Cannot represent min as a int64_t");

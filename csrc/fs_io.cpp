@@ -390,8 +390,15 @@ static PyMethodDef fs_io_C_methods[] = {
 };
 
 static struct PyModuleDef fs_io_C_module = {
-    PyModuleDef_HEAD_INIT, "fs_io_C", "Filesystem helpers for KV offload", -1,
+    PyModuleDef_HEAD_INIT,
+    "fs_io_C",
+    "Filesystem helpers for KV offload",
+    -1,
     fs_io_C_methods,
+    nullptr,
+    nullptr,
+    nullptr,
+    nullptr,
 };
 
 PyMODINIT_FUNC PyInit_fs_io_C(void) { return PyModule_Create(&fs_io_C_module); }

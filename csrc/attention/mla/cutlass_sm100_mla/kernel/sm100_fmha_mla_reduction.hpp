@@ -76,7 +76,7 @@ struct Sm100FmhaMlaReductionKernel {
   };
   using Params = Arguments;
 
-  static Params to_underlying_arguments(Arguments const& args, void* workspace) {
+  static Params to_underlying_arguments(Arguments const& args, void* /*workspace*/) {
     return {args.ptr_oaccum, args.ptr_o, args.ptr_lseaccum, args.ptr_lse,
 	    args.scale, args.num_batches, args.split_kv, args.dim_k, args.ptr_seq,
 	    args.ptr_split_kv, args.tile_shape_s};

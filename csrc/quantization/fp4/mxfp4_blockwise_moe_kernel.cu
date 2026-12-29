@@ -140,7 +140,7 @@ void mxfp4_run_get_group_gemm_starts(
     torch::stable::Tensor const& b_scales,
     torch::stable::Tensor const& expert_offsets,
     torch::stable::Tensor const& sf_offsets,
-    torch::stable::Tensor const& problem_sizes, int M, int N, int K) {
+    torch::stable::Tensor const& problem_sizes, int /*M*/, int N, int K) {
   int num_experts = (int)expert_offsets.size(0);
   const torch::stable::accelerator::DeviceGuard device_guard(
       a_tensors.get_device_index());

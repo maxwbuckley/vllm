@@ -150,7 +150,8 @@ namespace {
 // Whether this build has the CUTLASS 3.x kernels (which also serve block FP8)
 // that cutlass_scaled_mm() dispatches to for this capability. Kernel selectors
 // trust the support helpers, so they must only report compiled archs.
-bool cutlass_scaled_mm_c3x_compiled_for(int64_t cuda_device_capability) {
+bool cutlass_scaled_mm_c3x_compiled_for(
+    [[maybe_unused]] int64_t cuda_device_capability) {
 #if defined ENABLE_SCALED_MM_SM120 && ENABLE_SCALED_MM_SM120
   if (cuda_device_capability >= 120 && cuda_device_capability < 130) {
     return true;
@@ -189,7 +190,8 @@ bool cutlass_scaled_mm_supports_block_fp8(int64_t cuda_device_capability) {
   return cutlass_scaled_mm_c3x_compiled_for(cuda_device_capability);
 }
 
-bool cutlass_group_gemm_supported(int64_t cuda_device_capability) {
+bool cutlass_group_gemm_supported(
+    [[maybe_unused]] int64_t cuda_device_capability) {
   // CUTLASS grouped FP8 kernels need at least CUDA 12.3 and SM90 (Hopper)
   // or CUDA 12.8 and SM100 (Blackwell). Only report archs that have an
   // actual cutlass_moe_mm dispatch compiled into this file.
@@ -310,17 +312,18 @@ void cutlass_scaled_mm(torch::stable::Tensor& c, torch::stable::Tensor const& a,
       version_num);
 }
 
-void cutlass_moe_mm(torch::stable::Tensor& out_tensors,
-                    torch::stable::Tensor const& a_tensors,
-                    torch::stable::Tensor const& b_tensors,
-                    torch::stable::Tensor const& a_scales,
-                    torch::stable::Tensor const& b_scales,
-                    torch::stable::Tensor const& expert_offsets,
-                    torch::stable::Tensor const& problem_sizes,
-                    torch::stable::Tensor const& a_strides,
-                    torch::stable::Tensor const& b_strides,
-                    torch::stable::Tensor const& c_strides, bool per_act_token,
-                    bool per_out_ch) {
+void cutlass_moe_mm(
+    [[maybe_unused]] torch::stable::Tensor& out_tensors,
+    [[maybe_unused]] torch::stable::Tensor const& a_tensors,
+    [[maybe_unused]] torch::stable::Tensor const& b_tensors,
+    [[maybe_unused]] torch::stable::Tensor const& a_scales,
+    [[maybe_unused]] torch::stable::Tensor const& b_scales,
+    [[maybe_unused]] torch::stable::Tensor const& expert_offsets,
+    [[maybe_unused]] torch::stable::Tensor const& problem_sizes,
+    [[maybe_unused]] torch::stable::Tensor const& a_strides,
+    [[maybe_unused]] torch::stable::Tensor const& b_strides,
+    [[maybe_unused]] torch::stable::Tensor const& c_strides,
+    [[maybe_unused]] bool per_act_token, [[maybe_unused]] bool per_out_ch) {
   int32_t version_num = get_sm_version_num();
 #if defined ENABLE_CUTLASS_MOE_SM100 && ENABLE_CUTLASS_MOE_SM100
   if (version_num >= 100 && version_num < 110) {
@@ -345,16 +348,19 @@ void cutlass_moe_mm(torch::stable::Tensor& out_tensors,
 }
 
 void get_cutlass_moe_mm_data(
-    const torch::stable::Tensor& topk_ids,
-    torch::stable::Tensor& expert_offsets,
-    torch::stable::Tensor& problem_sizes1,
-    torch::stable::Tensor& problem_sizes2,
-    torch::stable::Tensor& input_permutation,
-    torch::stable::Tensor& output_permutation, const int64_t num_experts,
-    const int64_t n, const int64_t k,
-    const std::optional<torch::stable::Tensor>& blockscale_offsets,
-    const bool is_gated,
-    const std::optional<torch::stable::Tensor>& sorted_expert_ids) {
+    [[maybe_unused]] const torch::stable::Tensor& topk_ids,
+    [[maybe_unused]] torch::stable::Tensor& expert_offsets,
+    [[maybe_unused]] torch::stable::Tensor& problem_sizes1,
+    [[maybe_unused]] torch::stable::Tensor& problem_sizes2,
+    [[maybe_unused]] torch::stable::Tensor& input_permutation,
+    [[maybe_unused]] torch::stable::Tensor& output_permutation,
+    [[maybe_unused]] const int64_t num_experts,
+    [[maybe_unused]] const int64_t n, [[maybe_unused]] const int64_t k,
+    [[maybe_unused]] const std::optional<torch::stable::Tensor>&
+        blockscale_offsets,
+    [[maybe_unused]] const bool is_gated,
+    [[maybe_unused]] const std::optional<torch::stable::Tensor>&
+        sorted_expert_ids) {
   // This function currently gets compiled only if we have a valid cutlass moe
   // mm to run it for.
   int32_t version_num = get_sm_version_num();
@@ -375,10 +381,11 @@ void get_cutlass_moe_mm_data(
 }
 
 void get_cutlass_moe_mm_problem_sizes_from_expert_offsets(
-    const torch::stable::Tensor& expert_first_token_offset,
-    torch::stable::Tensor& problem_sizes1,
-    torch::stable::Tensor& problem_sizes2, const int64_t n, const int64_t k,
-    const bool swap_ab) {
+    [[maybe_unused]] const torch::stable::Tensor& expert_first_token_offset,
+    [[maybe_unused]] torch::stable::Tensor& problem_sizes1,
+    [[maybe_unused]] torch::stable::Tensor& problem_sizes2,
+    [[maybe_unused]] const int64_t n, [[maybe_unused]] const int64_t k,
+    [[maybe_unused]] const bool swap_ab) {
   int32_t version_num = get_sm_version_num();
 #if (defined ENABLE_CUTLASS_MOE_SM90 && ENABLE_CUTLASS_MOE_SM90) ||   \
     (defined ENABLE_CUTLASS_MOE_SM100 && ENABLE_CUTLASS_MOE_SM100) || \
@@ -395,12 +402,13 @@ void get_cutlass_moe_mm_problem_sizes_from_expert_offsets(
 }
 
 void get_cutlass_batched_moe_mm_data(
-    torch::stable::Tensor& expert_offsets,
-    torch::stable::Tensor& problem_sizes1,
-    torch::stable::Tensor& problem_sizes2,
-    const torch::stable::Tensor& expert_num_tokens,
-    const int64_t num_local_experts, const int64_t padded_m, const int64_t n,
-    const int64_t k) {
+    [[maybe_unused]] torch::stable::Tensor& expert_offsets,
+    [[maybe_unused]] torch::stable::Tensor& problem_sizes1,
+    [[maybe_unused]] torch::stable::Tensor& problem_sizes2,
+    [[maybe_unused]] const torch::stable::Tensor& expert_num_tokens,
+    [[maybe_unused]] const int64_t num_local_experts,
+    [[maybe_unused]] const int64_t padded_m, [[maybe_unused]] const int64_t n,
+    [[maybe_unused]] const int64_t k) {
   // This function currently gets compiled only if we have a valid cutlass moe
   // mm to run it for.
   int32_t version_num = get_sm_version_num();

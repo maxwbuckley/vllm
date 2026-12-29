@@ -39,6 +39,9 @@ message(STATUS "Target device: ${VLLM_TARGET_DEVICE}")
 
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/utils.cmake)
 
+option(VLLM_WARNINGS_AS_ERRORS
+  "Treat C++ and CUDA compiler warnings as errors on vLLM targets" ON)
+
 # Suppress potential warnings about unused manually-specified variables
 set(ignoreMe "${VLLM_PYTHON_PATH}")
 
@@ -133,6 +136,7 @@ define_extension_target(
   COMPILE_FLAGS ${SPINLOOP_COMPILE_FLAGS}
   USE_SABI 3.11
   WITH_SOABI)
+vllm_enable_warnings(spinloop)
 
 #
 # fs_io extension (pure CXX; must stay above the non-CUDA device branch
@@ -147,6 +151,7 @@ define_extension_target(
   SOURCES csrc/fs_io.cpp
   USE_SABI 3.11
   WITH_SOABI)
+vllm_enable_warnings(fs_io_C)
 
 #
 # Forward the non-CUDA device extensions to external CMake scripts.
@@ -224,9 +229,9 @@ if(VLLM_GPU_LANG STREQUAL "CUDA")
 
   # Host C++ sources also include CUDA headers. CUDA 13 moved CCCL headers
   # into a separate include directory.
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include")
+  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -isystem ${CUDA_TOOLKIT_ROOT_DIR}/include")
   if(CUDA_VERSION VERSION_GREATER_EQUAL 13.0)
-    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -I${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -isystem ${CUDA_TOOLKIT_ROOT_DIR}/include/cccl")
   endif()
 elseif(VLLM_GPU_LANG STREQUAL "HIP")
   #
@@ -317,6 +322,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     LIBRARIES ${CUMEM_LIBS}
     USE_SABI 3.8
     WITH_SOABI)
+  vllm_enable_warnings(cumem_allocator)
   if(VLLM_GPU_LANG STREQUAL "HIP")
     target_compile_definitions(cumem_allocator PRIVATE USE_ROCM __HIP_PLATFORM_AMD__)
     target_include_directories(cumem_allocator SYSTEM PRIVATE "${ROCM_PATH}/include")
@@ -363,7 +369,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
           "${CMAKE_CURRENT_LIST_DIR}/cmake/patches/pytorch_stable_string.patch"
         COMMAND_ERROR_IS_FATAL ANY)
 
-      include_directories(BEFORE "${TORCH_SHADOW_INCLUDE_DIR}")
+      include_directories(SYSTEM BEFORE "${TORCH_SHADOW_INCLUDE_DIR}")
     endif()
   endif()
 
@@ -854,6 +860,10 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
       ARCHS 12.9: 10.0f
       SRCS "csrc/attention/dsa/fused_mqa_topk/fused_mqa_topk.cu"
       DEFINES VLLM_ENABLE_FUSED_MQA_TOPK=1
+      # DeepGEMM's bundled CUTLASS headers are added via -I (not -isystem) so
+      # they take precedence over vLLM's CUTLASS, and trigger unused-parameter
+      # warnings in host compilation.
+      COMPILE_OPTIONS -Xcompiler=-Wno-unused-parameter
       INCLUDE_DIRECTORIES
         "${deepgemm_SOURCE_DIR}/deep_gemm/include"
         "${deepgemm_SOURCE_DIR}/third-party/cutlass/include"
@@ -1073,6 +1083,7 @@ if(VLLM_GPU_LANG STREQUAL "CUDA" OR VLLM_GPU_LANG STREQUAL "HIP")
     INCLUDE_DIRECTORIES ${CUTLASS_INCLUDE_DIR} ${CUTLASS_TOOLS_UTIL_INCLUDE_DIR}
     USE_SABI 3
     WITH_SOABI)
+  vllm_enable_warnings(_C)
   if(VLLM_OCTAVE_KV)
     # MFMA accumulators in VGPRs: in AGPRs every online-softmax rescale of the
     # output copies it through 64 extra VGPRs and halves the occupancy.

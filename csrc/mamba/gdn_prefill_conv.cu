@@ -39,8 +39,11 @@ DEVINL float2 bf16x2_to_f32x2(unsigned v) {
 // Packed FFMA2/FMUL2 for the conv taps and SiLU, sm_103a only: sm_100a/100f
 // cubins spill in the hot loop (+20%, nvcc 13.1 and 13.4, cause unknown), and
 // sm_110/120 lack the instructions.
-#define GDN_HAS_F32X2 \
-  (defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1030) && (__CUDA_ARCH__ < 1100))
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1030) && (__CUDA_ARCH__ < 1100)
+  #define GDN_HAS_F32X2 1
+#else
+  #define GDN_HAS_F32X2 0
+#endif
 
 DEVINL float2 ffma2(float2 a, float2 b, float2 c) {
 #if GDN_HAS_F32X2
@@ -153,9 +156,20 @@ __device__ __noinline__ void state_epilogue(long stride_state_dim,
   }
 }
 
+// Caps ptxas at 80 regs on 32/24-CTA SMs (uses 72), which measured best.
+// SM75/86/87/89/107 support <= 16 CTAs/SM and SM11x/12x support <= 24 CTAs/SM.
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || \
+                               __CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+constexpr int kGdnMinBlocksPerSM = 25;
+#elif defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1100
+constexpr int kGdnMinBlocksPerSM = 24;
+#else
+constexpr int kGdnMinBlocksPerSM = 16;
+#endif
+
 template <int CHUNK>
-// Caps ptxas at 80 regs (uses 72), which measured best.
-__global__ void __launch_bounds__(32, 25) gdn_prefill_conv_kernel(Ptrs p) {
+__global__ void __launch_bounds__(32, kGdnMinBlocksPerSM)
+    gdn_prefill_conv_kernel(Ptrs p) {
   constexpr int D = 128;
   constexpr int PF = 8;  // rows prefetched ahead in the register queue
   const int lane = threadIdx.x & 31;

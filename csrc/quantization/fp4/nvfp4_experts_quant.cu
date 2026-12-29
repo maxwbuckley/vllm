@@ -273,7 +273,8 @@ void quant_impl(void* output, void* output_scale, void* input,
       vllm_runtime_blocks_per_sm(static_cast<int>(block.x));
   dim3 grid(std::min(static_cast<int>((totalWorkSize + block.x - 1) / block.x),
                      multiProcessorCount * numBlocksPerSM));
-  while (grid.x <= multiProcessorCount && block.x > 64) {
+  while (grid.x <= static_cast<unsigned int>(multiProcessorCount) &&
+         block.x > 64) {
     grid.x *= 2;
     block.x = (block.x + 1) / 2;
   }

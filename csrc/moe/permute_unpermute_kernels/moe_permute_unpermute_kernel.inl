@@ -82,7 +82,9 @@ __host__ __device__ constexpr static U arrayConvert(T const& input) {
   using Type = typename U::Element;
   static_assert(T::kElements == U::kElements);
   U u;
-#pragma unroll
+#ifdef __CUDA_ARCH__
+  #pragma unroll
+#endif
   for (int i = 0; i < U::kElements; i++) {
     u[i] = static_cast<Type>(input[i]);
   }

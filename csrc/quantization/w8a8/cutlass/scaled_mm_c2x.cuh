@@ -180,12 +180,13 @@ inline void fallback_cutlass_gemm_caller(torch::stable::Tensor& out,
   size_t const fallback_gemm_shared_mem_size =
       sizeof(typename FallbackGemm::KernelType::SharedStorage);
 
-  if (gemm_shared_mem_size <= max_shared_mem_per_block_opt_in) {
+  size_t const max_shared_mem =
+      static_cast<size_t>(max_shared_mem_per_block_opt_in);
+  if (gemm_shared_mem_size <= max_shared_mem) {
     return cutlass_gemm_caller<Gemm>(out, a, b,
                                      std::forward<EpilogueArgs>(args)...);
   } else {
-    STD_TORCH_CHECK(fallback_gemm_shared_mem_size <=
-                    max_shared_mem_per_block_opt_in);
+    STD_TORCH_CHECK(fallback_gemm_shared_mem_size <= max_shared_mem);
     return cutlass_gemm_caller<FallbackGemm>(
         out, a, b, std::forward<EpilogueArgs>(args)...);
   }

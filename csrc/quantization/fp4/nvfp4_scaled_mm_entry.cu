@@ -37,13 +37,13 @@ void cutlass_scaled_fp4_mm_sm120a(
     std::optional<torch::stable::Tensor> const& bias);
 #endif
 
-void cutlass_scaled_fp4_mm(torch::stable::Tensor& D,
-                           const torch::stable::Tensor& A,
-                           const torch::stable::Tensor& B,
-                           const torch::stable::Tensor& A_sf,
-                           const torch::stable::Tensor& B_sf,
-                           const torch::stable::Tensor& alpha,
-                           const std::optional<torch::stable::Tensor>& bias) {
+void cutlass_scaled_fp4_mm(
+    [[maybe_unused]] torch::stable::Tensor& D, const torch::stable::Tensor& A,
+    [[maybe_unused]] const torch::stable::Tensor& B,
+    [[maybe_unused]] const torch::stable::Tensor& A_sf,
+    [[maybe_unused]] const torch::stable::Tensor& B_sf,
+    [[maybe_unused]] const torch::stable::Tensor& alpha,
+    [[maybe_unused]] const std::optional<torch::stable::Tensor>& bias) {
   // Make sure we're on A's device.
   const torch::stable::accelerator::DeviceGuard device_guard(
       A.get_device_index());
@@ -70,7 +70,8 @@ void cutlass_scaled_fp4_mm(torch::stable::Tensor& D,
       ". Recompile with CUDA >= 12.8 and CC >= 100.");
 }
 
-bool cutlass_scaled_mm_supports_fp4(int64_t cuda_device_capability) {
+bool cutlass_scaled_mm_supports_fp4(
+    [[maybe_unused]] int64_t cuda_device_capability) {
   int runtimeVersion;
   cudaRuntimeGetVersion(&runtimeVersion);
   if (runtimeVersion < 12080) return false;

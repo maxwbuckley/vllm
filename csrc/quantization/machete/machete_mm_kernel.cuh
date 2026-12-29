@@ -172,7 +172,7 @@ struct MacheteKernelTemplate {
   using EpilogueArguments = typename GemmKernel::EpilogueArguments;
 
   static Arguments create_arguments(
-      cudaStream_t stream,
+      cudaStream_t /*stream*/,
       torch::stable::Tensor const& A,  // MxK matrix
       torch::stable::Tensor const& B,  // KxN prepacked matrix
       torch::stable::Tensor& D,        // MxN matrix
