@@ -32,15 +32,21 @@ if current_platform.is_cuda():
         )
 
         _CUDA_FLASH_ATTN_AVAILABLE = True
-    except ImportError:
+    except ImportError as _import_err:
+        _fa_import_err = _import_err
+        logger.warning(
+            "Failed to import vllm.vllm_flash_attn (%s); "
+            "FlashAttention backend will be unavailable on CUDA.",
+            _fa_import_err,
+        )
         compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
         get_scheduler_metadata = None  # type: ignore[assignment]
 
         def flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
             raise ImportError(
                 "vllm.vllm_flash_attn is not installed "
-                "(built with VLLM_BUILD_FLASH_ATTN=OFF)."
-            )
+                "(built with VLLM_BUILD_FLASH_ATTN=OFF or failed to import)."
+            ) from _fa_import_err
 
 elif current_platform.is_xpu():
     from vllm import _custom_ops as ops

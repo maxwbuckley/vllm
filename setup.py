@@ -387,6 +387,9 @@ class cmake_build_ext(build_ext):
             if not (fa_disabled and target_name(ext.name) in fa_targets)
             and not (fa3_disabled and target_name(ext.name) == "_vllm_fa3_C")
         ]
+        # Prune disabled extensions so setuptools' copy_extensions_to_source()
+        # does not copy stale artifacts from previous builds.
+        self.extensions = active_extensions
         targets = [target_name(ext.name) for ext in active_extensions]
 
         num_jobs, _ = self.compute_num_jobs()
