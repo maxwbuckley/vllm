@@ -37,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.topk_weight_and_reduce import (
 from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     get_marlin_workspace,
+    is_marlin_compiled,
     marlin_moe_intermediate_size,
 )
 from vllm.model_executor.layers.quantization.utils.mxfp8_utils import (
@@ -578,7 +579,7 @@ class MarlinExpertsBase(mk.FusedMoEExpertsModular):
     @staticmethod
     def _supports_current_device() -> bool:
         p = current_platform
-        return p.is_cuda() and p.has_device_capability((7, 5))
+        return p.is_cuda() and p.has_device_capability((7, 5)) and is_marlin_compiled()
 
     @staticmethod
     def _supports_no_act_and_mul() -> bool:

@@ -2,7 +2,11 @@
 # arches in the CMake syntax (75-real, 89-virtual, etc), since we clear the
 # arches in the CUDA case (and instead set the gencodes on a per file basis)
 # we need to manually set VLLM_GPU_ARCHES here.
+# Check before FetchContent_MakeAvailable (vllm-flash-attn overwrites helper
+# functions) whether any requested CUDA arch actually supports FA3 (SM90).
+set(_VLLM_FA3_ARCHS "")
 if(VLLM_GPU_LANG STREQUAL "CUDA")
+  cuda_archs_for_compiler(_VLLM_FA3_ARCHS "${CUDA_ARCHS}" 9.0a)
   foreach(_ARCH ${CUDA_ARCHS})
     string(REPLACE "." "" _ARCH "${_ARCH}")
     list(APPEND VLLM_GPU_ARCHES "${_ARCH}-real")
@@ -53,16 +57,59 @@ install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY FALSE)" ALL_COMPONENTS)
 install(CODE "set(OLD_CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${CMAKE_INSTALL_PREFIX}/vllm/\")" ALL_COMPONENTS)
 
-# Fetch the vllm-flash-attn library
-FetchContent_MakeAvailable(vllm-flash-attn)
+# Fetch the vllm-flash-attn library. When no SM90 arch is targeted, upstream
+# vllm-flash-attn's CMakeLists.txt still hardcodes `set(FA3_ENABLED ON)` and
+# defines _vllm_fa3_C (194 Hopper TUs with empty gencode flags) plus a
+# mandatory install rule. Stage a lightweight wrapper directory in the build
+# tree with `FA3_ENABLED OFF` so the upstream source tree is never modified and
+# both `cmake --build --target install` and `setup.py` succeed cleanly.
+if(VLLM_GPU_LANG STREQUAL "CUDA" AND NOT _VLLM_FA3_ARCHS)
+  cmake_policy(PUSH)
+  if(POLICY CMP0169)
+    cmake_policy(SET CMP0169 OLD)
+  endif()
+  FetchContent_GetProperties(vllm-flash-attn)
+  if(NOT vllm-flash-attn_POPULATED)
+    FetchContent_Populate(vllm-flash-attn)
+  endif()
+  cmake_policy(POP)
+
+  set(_VLLM_FA_WRAPPER_DIR "${CMAKE_BINARY_DIR}/vllm-flash-attn-src-nofa3")
+  file(REMOVE_RECURSE "${_VLLM_FA_WRAPPER_DIR}")
+  file(MAKE_DIRECTORY "${_VLLM_FA_WRAPPER_DIR}")
+  file(GLOB _VLLM_FA_ENTRIES RELATIVE "${vllm-flash-attn_SOURCE_DIR}"
+    "${vllm-flash-attn_SOURCE_DIR}/*")
+  foreach(_entry IN LISTS _VLLM_FA_ENTRIES)
+    if(NOT _entry STREQUAL "CMakeLists.txt" AND NOT _entry STREQUAL ".git")
+      file(CREATE_LINK
+        "${vllm-flash-attn_SOURCE_DIR}/${_entry}"
+        "${_VLLM_FA_WRAPPER_DIR}/${_entry}"
+        SYMBOLIC)
+    endif()
+  endforeach()
+  file(READ "${vllm-flash-attn_SOURCE_DIR}/CMakeLists.txt" _VLLM_FA_CMAKE)
+  string(REPLACE "set(FA3_ENABLED ON)" "set(FA3_ENABLED OFF)"
+    _VLLM_FA_CMAKE "${_VLLM_FA_CMAKE}")
+  file(WRITE "${_VLLM_FA_WRAPPER_DIR}/CMakeLists.txt" "${_VLLM_FA_CMAKE}")
+  message(STATUS "Skipping _vllm_fa3_C: no SM90 arch in ${CUDA_ARCHS}")
+  add_subdirectory("${_VLLM_FA_WRAPPER_DIR}" "${CMAKE_BINARY_DIR}/vllm-flash-attn")
+  set(VLLM_FA3_BUILT OFF CACHE INTERNAL "")
+else()
+  FetchContent_MakeAvailable(vllm-flash-attn)
+  set(VLLM_FA3_BUILT ON CACHE INTERNAL "")
+endif()
 message(STATUS "vllm-flash-attn is available at ${vllm-flash-attn_SOURCE_DIR}")
 
 # Restore the install prefix after FA's install rules
 install(CODE "set(CMAKE_INSTALL_PREFIX \"\${OLD_CMAKE_INSTALL_PREFIX}\")" ALL_COMPONENTS)
 install(CODE "set(CMAKE_INSTALL_LOCAL_ONLY TRUE)" ALL_COMPONENTS)
 
-# Install shared Python files for both FA2 and FA3 components
-foreach(_FA_COMPONENT _vllm_fa2_C _vllm_fa3_C)
+# Install shared Python files for enabled FA components
+set(_VLLM_FA_COMPONENTS _vllm_fa2_C)
+if(VLLM_FA3_BUILT)
+  list(APPEND _VLLM_FA_COMPONENTS _vllm_fa3_C)
+endif()
+foreach(_FA_COMPONENT IN LISTS _VLLM_FA_COMPONENTS)
   # Ensure the vllm/vllm_flash_attn directory exists before installation
   install(CODE "file(MAKE_DIRECTORY \"\${CMAKE_INSTALL_PREFIX}/vllm/vllm_flash_attn\")"
     COMPONENT ${_FA_COMPONENT})

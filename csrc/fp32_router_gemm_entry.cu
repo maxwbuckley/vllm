@@ -25,7 +25,7 @@ inline int getSMVersion() {
 static constexpr int FP32_MAX_TOKENS = 32;
 
 // Supported (hidden_dim, num_experts) pairs (must match the instantiations in
-// fp32_router_gemm.cu).
+// fp32_router_gemm_e*_h*.cu).
 static inline bool fp32_router_gemm_supported(int hidden_dim, int num_experts) {
   return (hidden_dim == 3072 && num_experts == 256) ||
          (hidden_dim == 6144 && num_experts == 128) ||
@@ -34,7 +34,7 @@ static inline bool fp32_router_gemm_supported(int hidden_dim, int num_experts) {
          (hidden_dim == 8192 && num_experts == 256);
 }
 
-// Forward declarations — 4 template params must match fp32_router_gemm.cu
+// Forward declarations — 4 template params must match fp32_router_gemm.cuh
 template <typename InputT, int kNumTokens, int kNumExperts, int kHiddenDim>
 void invokeFp32RouterGemm(float* output, InputT const* mat_a,
                           float const* mat_b, cudaStream_t stream);

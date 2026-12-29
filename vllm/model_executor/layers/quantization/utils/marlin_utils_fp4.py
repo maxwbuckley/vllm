@@ -9,6 +9,7 @@ from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.quantization.utils.marlin_utils import (
     USE_FP32_REDUCE_DEFAULT,
+    is_marlin_compiled,
     marlin_pad_dim,
     marlin_pad_qweight,
     marlin_pad_scales,
@@ -30,7 +31,11 @@ logger = init_logger(__name__)
 
 
 def is_fp4_marlin_supported():
-    return current_platform.is_cuda() and current_platform.has_device_capability(75)
+    return (
+        current_platform.is_cuda()
+        and current_platform.has_device_capability(75)
+        and is_marlin_compiled()
+    )
 
 
 def _nvfp4_compute_scale_factor(

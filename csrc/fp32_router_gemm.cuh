@@ -1,3 +1,5 @@
+#pragma once
+
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 //
@@ -176,7 +178,7 @@ __global__ __launch_bounds__(
 
 template <typename InputT, int kBlockSize, int kEPB, int kNumTokens,
           int kNumExperts, int kHiddenDim, int kTGroups = 1>
-static void launchFp32RouterGemm(float* output, InputT const* mat_a,
+inline void launchFp32RouterGemm(float* output, InputT const* mat_a,
                                  float const* mat_b, cudaStream_t stream) {
   static_assert(kNumExperts % kEPB == 0);
   cudaLaunchConfig_t config;
@@ -196,7 +198,7 @@ static void launchFp32RouterGemm(float* output, InputT const* mat_a,
       output, mat_a, mat_b);
 }
 
-static bool isBlackwellFamily() {
+inline bool isBlackwellFamily() {
   static int sm = []() {
     int dev = 0, major = 0, minor = 0;
     cudaGetDevice(&dev);
@@ -350,18 +352,6 @@ void invokeFp32RouterGemm(float* output, InputT const* mat_a,
   INSTANTIATE(T, 31, E, H)       \
   INSTANTIATE(T, 32, E, H)
 
-INSTANTIATE_ALL(float, 256, 3072)
-INSTANTIATE_ALL(__nv_bfloat16, 256, 3072)
-INSTANTIATE_ALL(float, 128, 6144)
-INSTANTIATE_ALL(__nv_bfloat16, 128, 6144)
-
-INSTANTIATE_ALL(float, 256, 5120)
-INSTANTIATE_ALL(__nv_bfloat16, 256, 5120)
-
-INSTANTIATE_ALL(float, 352, 4096)
-INSTANTIATE_ALL(__nv_bfloat16, 352, 4096)
-INSTANTIATE_ALL(float, 256, 8192)
-INSTANTIATE_ALL(__nv_bfloat16, 256, 8192)
 
 #define INSTANTIATE_LARGE(T, E, H) \
   INSTANTIATE(T, 33, E, H)         \
@@ -380,11 +370,3 @@ INSTANTIATE_ALL(__nv_bfloat16, 256, 8192)
   INSTANTIATE(T, 46, E, H)         \
   INSTANTIATE(T, 47, E, H)         \
   INSTANTIATE(T, 48, E, H)
-
-INSTANTIATE_LARGE(float, 256, 5120)
-INSTANTIATE_LARGE(__nv_bfloat16, 256, 5120)
-
-#undef INSTANTIATE_LARGE
-
-#undef INSTANTIATE_ALL
-#undef INSTANTIATE

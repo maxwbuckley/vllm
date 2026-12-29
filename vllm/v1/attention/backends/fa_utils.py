@@ -19,14 +19,34 @@ FA4_SM90_FP8_HEAD_SIZES = (64, 96, 128, 192, 256)
 # This module-level flag avoids repeated import attempts and ensures
 # consistent behavior (similar to IS_AITER_FOUND in _aiter_ops.py).
 _ROCM_FLASH_ATTN_AVAILABLE = False
+_CUDA_FLASH_ATTN_AVAILABLE = False
 
 if current_platform.is_cuda():
     from vllm._custom_ops import reshape_and_cache_flash
-    from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
-        compile_flash_attn_varlen_func_from_specs,
-        flash_attn_varlen_func,
-        get_scheduler_metadata,
-    )
+
+    try:
+        from vllm.vllm_flash_attn import (  # type: ignore[attr-defined]
+            compile_flash_attn_varlen_func_from_specs,
+            flash_attn_varlen_func,
+            get_scheduler_metadata,
+        )
+
+        _CUDA_FLASH_ATTN_AVAILABLE = True
+    except ImportError as _import_err:
+        _fa_import_err = _import_err
+        logger.warning(
+            "Failed to import vllm.vllm_flash_attn (%s); "
+            "FlashAttention backend will be unavailable on CUDA.",
+            _fa_import_err,
+        )
+        compile_flash_attn_varlen_func_from_specs = None  # type: ignore[assignment]
+        get_scheduler_metadata = None  # type: ignore[assignment]
+
+        def flash_attn_varlen_func(*args: Any, **kwargs: Any) -> Any:  # type: ignore[misc]
+            raise ImportError(
+                "vllm.vllm_flash_attn is not installed "
+                "(built with VLLM_BUILD_FLASH_ATTN=OFF or failed to import)."
+            ) from _fa_import_err
 
 elif current_platform.is_xpu():
     from vllm import _custom_ops as ops
@@ -321,8 +341,10 @@ def is_flash_attn_varlen_func_available() -> bool:
         bool: True if a working flash_attn_varlen_func implementation is available.
 
     """
-    if current_platform.is_cuda() or current_platform.is_xpu():
-        # CUDA and XPU always have flash_attn_varlen_func available
+    if current_platform.is_cuda():
+        return _CUDA_FLASH_ATTN_AVAILABLE
+
+    if current_platform.is_xpu():
         return True
 
     if current_platform.is_rocm():

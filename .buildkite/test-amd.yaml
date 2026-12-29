@@ -1328,7 +1328,7 @@ steps:
   source_file_dependencies:
   - csrc/attention/
   - csrc/core/vec_dtypes/
-  - csrc/fused_minimax_m3_qknorm_rope_kv_insert_kernel.cu
+  - csrc/fused_minimax_m3_
   - vllm/v1/attention
   - vllm/model_executor/layers/attention
   - tests/kernels/attention
@@ -4699,11 +4699,7 @@ steps:
   - csrc/fused_deepseek_v4_qnorm_rope_kv_insert_kernel.cu
   - vllm/models/deepseek_v4/common/ops/
   - tests/kernels/test_fused_deepseek_v4_qnorm_rope_kv_insert.py
-  - csrc/attention/dsa/topk/topk.cu
-  - csrc/attention/dsa/topk/persistent_topk.cuh
-  - csrc/attention/dsa/topk/sampled_topk.cuh
-  - csrc/attention/dsa/topk/topk_histogram_4096.cuh
-  - csrc/attention/dsa/topk/topk_histogram_4096_overflow.cuh
+  - csrc/attention/dsa/topk/
   - vllm/model_executor/layers/indexer_topk.py
   - vllm/v1/attention/ops/rocm_aiter_mla_sparse.py
   - tests/kernels/test_top_k_per_row.py
