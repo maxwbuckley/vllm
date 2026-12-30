@@ -299,8 +299,8 @@ def _hc_down_partial_kernel(
     BLOCK_N: tl.constexpr,
     BLOCK_K: tl.constexpr,
 ) -> None:
-    offs_m = (tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
-    offs_n = (tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
+    offs_m = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
     offs_k = tl.arange(0, BLOCK_K)
     pid_k = tl.program_id(1)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
@@ -564,7 +564,7 @@ def _hc_down_fp8_partial_kernel(
     offs_m = (tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     offs_n = (tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)).to(tl.int64)
     offs_k = tl.arange(0, BLOCK_K)
-    pid_k = tl.program_id(1)
+    pid_k = tl.program_id(1).to(tl.int64)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for k in range(pid_k * K_SPLIT, (pid_k + 1) * K_SPLIT, BLOCK_K):
         a = tl.load(
@@ -596,7 +596,7 @@ def _hc_down_fp8_silu_epilogue_kernel(
     BLOCK_N_OUT: tl.constexpr,
     HAS_INJECTION: tl.constexpr,
 ) -> None:
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_N_OUT)
     mask = offs < N
     acc = tl.zeros((BLOCK_N_OUT,), tl.float32)
@@ -630,9 +630,48 @@ def hc_down_silu_fp8_triton(
     """Fused W8A16 (FP8 weights x BF16/FP16 activations) down+inject GEMM + SiLU
     for Jetson AGX Thor SM110. Keeps activations in full BF16 while halving weight
     DRAM bandwidth and fusing SiLU + split."""
+    if xn.ndim != 2:
+        raise ValueError(f"Expected 2D xn, got {xn.ndim}D")
     num_tokens, K = xn.shape
-    assert xn.stride(1) == 1, "hc_down_silu_fp8_triton requires unit inner stride"
+    if xn.stride(1) != 1:
+        raise ValueError("hc_down_silu_fp8_triton requires unit inner stride")
+    if xn.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"Unsupported activation dtype {xn.dtype}")
+    if rank <= 0 or hc_count <= 0:
+        raise ValueError(f"rank ({rank}) and hc_count ({hc_count}) must be positive")
+    if K <= 0 or K % 128 != 0:
+        raise ValueError(
+            f"hc_down_silu_fp8_triton requires K > 0 and K % 128 == 0, got {K}"
+        )
     n = rank + hc_count if has_injection else rank
+    if (
+        w_fp8.ndim != 2
+        or w_fp8.dtype != torch.float8_e4m3fn
+        or not w_fp8.is_contiguous()
+        or w_fp8.device != xn.device
+        or w_fp8.shape[1] != K
+        or w_fp8.shape[0] < n
+    ):
+        raise ValueError(
+            f"Invalid w_fp8: shape={tuple(w_fp8.shape)}, dtype={w_fp8.dtype}, "
+            f"expected contiguous float8_e4m3fn (>={n}, {K}) on {xn.device}"
+        )
+    if (
+        w_scale.ndim != 1
+        or w_scale.dtype != torch.float32
+        or not w_scale.is_contiguous()
+        or w_scale.device != xn.device
+        or w_scale.shape[0] != w_fp8.shape[0]
+    ):
+        raise ValueError(
+            f"Invalid w_scale: shape={tuple(w_scale.shape)}, dtype={w_scale.dtype}, "
+            f"expected contiguous float32 ({w_fp8.shape[0]},) on {xn.device}"
+        )
+    if num_tokens == 0:
+        return (
+            xn.new_empty(0, rank),
+            xn.new_empty(0, hc_count) if has_injection else None,
+        )
     split_k = 8 if K % 1024 == 0 else (4 if K % 512 == 0 else 1)
     block_m = 16 if num_tokens <= 16 else 32
     block_n = 16
@@ -699,7 +738,7 @@ def _hc_up_gate_mix_fp8_triton_kernel(
     rows = (tile_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
     features = tile_h * cols_per_stream + cols % cols_per_stream
-    gate_cols = (cols // cols_per_stream) * HIDDEN + features
+    gate_cols = ((cols // cols_per_stream) * HIDDEN + features).to(tl.int64)
     k_offs = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for k0 in range(0, RANK, BLOCK_K):
@@ -720,7 +759,7 @@ def _hc_up_gate_mix_fp8_triton_kernel(
     gate = tl.permute(tl.reshape(gate, (BLOCK_M, HC, cols_per_stream)), (0, 2, 1))
     x = tl.permute(tl.reshape(x, (BLOCK_M, HC, cols_per_stream)), (0, 2, 1))
     mixed = tl.sum(gate * x, axis=2) / HC
-    out_cols = tile_h * cols_per_stream + tl.arange(0, cols_per_stream)
+    out_cols = (tile_h * cols_per_stream + tl.arange(0, cols_per_stream)).to(tl.int64)
     tl.store(
         out_ptr + rows[:, None] * HIDDEN + out_cols[None, :],
         mixed.to(out_ptr.dtype.element_ty),
@@ -760,7 +799,7 @@ def _hc_up_gate_mix_fp8_w8a8_triton_kernel(
     rows = (tile_m * BLOCK_M + tl.arange(0, BLOCK_M)).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
     features = tile_h * cols_per_stream + cols % cols_per_stream
-    gate_cols = (cols // cols_per_stream) * HIDDEN + features
+    gate_cols = ((cols // cols_per_stream) * HIDDEN + features).to(tl.int64)
     k_offs = tl.arange(0, BLOCK_K)
     acc = tl.zeros((BLOCK_M, BLOCK_N), tl.float32)
     for k0 in range(0, RANK, BLOCK_K):
@@ -784,7 +823,7 @@ def _hc_up_gate_mix_fp8_w8a8_triton_kernel(
     gate = tl.permute(tl.reshape(gate, (BLOCK_M, HC, cols_per_stream)), (0, 2, 1))
     x = tl.permute(tl.reshape(x, (BLOCK_M, HC, cols_per_stream)), (0, 2, 1))
     mixed = tl.sum(gate * x, axis=2) / HC
-    out_cols = tile_h * cols_per_stream + tl.arange(0, cols_per_stream)
+    out_cols = (tile_h * cols_per_stream + tl.arange(0, cols_per_stream)).to(tl.int64)
     tl.store(
         out_ptr + rows[:, None] * HIDDEN + out_cols[None, :],
         mixed.to(out_ptr.dtype.element_ty),
@@ -803,17 +842,61 @@ def hc_up_gate_mix_fp8_triton(
     SM110. Uses W8A16 (`block_n=64, num_stages=2`, ~9.5 us/layer) at decode
     (`M <= 32`) for full BF16 activation precision and 100% DRAM saturation, and
     W8A8 FP8 Tensor Cores (`block_m=64, block_n=128`) at prefill (`M > 32`)."""
+    if lowrank.ndim != 2 or xn.ndim != 2:
+        raise ValueError("hc_up_gate_mix_fp8_triton expects 2D lowrank and xn")
     num_tokens, rank = lowrank.shape
-    assert lowrank.stride(1) == 1 and xn.stride(1) == 1
+    if xn.shape[0] != num_tokens:
+        raise ValueError(f"Mismatched num_tokens: {num_tokens} vs {xn.shape[0]}")
+    if lowrank.stride(1) != 1 or xn.stride(1) != 1:
+        raise ValueError("hc_up_gate_mix_fp8_triton requires unit inner strides")
+    if lowrank.dtype != xn.dtype or xn.dtype not in (torch.bfloat16, torch.float16):
+        raise ValueError(f"Unsupported dtypes lowrank={lowrank.dtype}, xn={xn.dtype}")
+    if lowrank.device != xn.device:
+        raise ValueError("lowrank and xn must be on the same device")
+    if hc_count <= 0 or xn.shape[1] % hc_count != 0:
+        raise ValueError(f"Invalid hc_count={hc_count} for xn.shape[1]={xn.shape[1]}")
     hidden = xn.shape[1] // hc_count
+    if rank <= 0 or rank % 64 != 0:
+        raise ValueError(
+            "hc_up_gate_mix_fp8_triton requires rank > 0 and rank % 64 == 0, "
+            f"got {rank}"
+        )
+    block_n = 64 if num_tokens <= 32 else 128
+    if block_n % hc_count != 0:
+        raise ValueError(f"block_n={block_n} must be divisible by hc_count={hc_count}")
+    cols_per_stream = block_n // hc_count
+    if hidden <= 0 or hidden % cols_per_stream != 0:
+        raise ValueError(
+            f"hidden={hidden} must be a positive multiple of {cols_per_stream}"
+        )
+    if (
+        w_fp8.ndim != 2
+        or w_fp8.dtype != torch.float8_e4m3fn
+        or not w_fp8.is_contiguous()
+        or w_fp8.device != xn.device
+        or w_fp8.shape != (xn.shape[1], rank)
+    ):
+        raise ValueError(
+            f"Invalid w_fp8: shape={tuple(w_fp8.shape)}, dtype={w_fp8.dtype}, "
+            f"expected contiguous float8_e4m3fn ({xn.shape[1]}, {rank}) on {xn.device}"
+        )
+    if (
+        w_scale.ndim != 1
+        or w_scale.dtype != torch.float32
+        or not w_scale.is_contiguous()
+        or w_scale.device != xn.device
+        or w_scale.shape != (xn.shape[1],)
+    ):
+        raise ValueError(
+            f"Invalid w_scale: shape={tuple(w_scale.shape)}, dtype={w_scale.dtype}, "
+            f"expected contiguous float32 ({xn.shape[1]},) on {xn.device}"
+        )
     if num_tokens == 0:
         return xn.new_empty(0, hidden)
     out = xn.new_empty(num_tokens, hidden)
     block_k = 128 if rank % 128 == 0 else 64
     if num_tokens <= 32:
         block_m = 16 if num_tokens <= 16 else 32
-        block_n = 64 if hidden % (64 // hc_count) == 0 else 128
-        cols_per_stream = block_n // hc_count
         grid = (triton.cdiv(num_tokens, block_m) * (hidden // cols_per_stream),)
         _hc_up_gate_mix_fp8_triton_kernel[grid](
             lowrank,
@@ -841,8 +924,6 @@ def hc_up_gate_mix_fp8_triton(
         lowrank = lowrank.contiguous()
     lr_fp8, a_scale = ops.scaled_fp8_quant(lowrank, use_per_token_if_dynamic=True)
     block_m = 64
-    block_n = 128
-    cols_per_stream = block_n // hc_count
     grid = (triton.cdiv(num_tokens, block_m) * (hidden // cols_per_stream),)
     _hc_up_gate_mix_fp8_w8a8_triton_kernel[grid](
         lr_fp8,

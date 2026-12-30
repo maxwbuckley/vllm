@@ -10,6 +10,7 @@ import math
 
 import torch
 
+import vllm.envs as envs
 from vllm.platforms import current_platform
 from vllm.triton_utils import HAS_TRITON, tl, triton
 
@@ -115,6 +116,26 @@ def _compute_fly_entropy_sm110_triton(values: torch.Tensor, top_k: int) -> torch
     return ent
 
 
+def _should_use_fly_entropy_sm110_triton(
+    values: torch.Tensor, top_k: int, *, from_logits: bool
+) -> bool:
+    """Return True iff the CUDA SM110 fused Triton FLy top-k fast path is
+    eligible for `(values, top_k, from_logits)`."""
+    return (
+        HAS_TRITON
+        and from_logits
+        and not envs.VLLM_BATCH_INVARIANT
+        and current_platform.is_cuda()
+        and current_platform.is_device_capability(110)
+        and values.is_cuda
+        and values.dtype in (torch.bfloat16, torch.float16, torch.float32)
+        and values.stride(-1) == 1
+        and values.shape[0] > 0
+        and 8192 <= values.shape[-1] <= 1_048_576
+        and 2 <= top_k <= 8
+    )
+
+
 def compute_fly_entropy(
     values: torch.Tensor, entropy_top_k: int, *, from_logits: bool = False
 ) -> torch.Tensor:
@@ -139,18 +160,7 @@ def compute_fly_entropy(
 
     # On Jetson AGX Thor (CUDA SM110), avoid materializing an FP32 copy of the
     # full [M, V] logits tensor and running general radix topk for small top_k.
-    if (
-        HAS_TRITON
-        and from_logits
-        and values.is_cuda
-        and values.dtype in (torch.bfloat16, torch.float16, torch.float32)
-        and values.stride(-1) == 1
-        and values.shape[0] > 0
-        and 8192 <= values.shape[-1] <= 1_048_576
-        and 2 <= top_k <= 8
-        and current_platform.is_cuda()
-        and current_platform.is_device_capability(110)
-    ):
+    if _should_use_fly_entropy_sm110_triton(values, top_k, from_logits=from_logits):
         return _compute_fly_entropy_sm110_triton(values, top_k)
 
     values = values.to(torch.float32)

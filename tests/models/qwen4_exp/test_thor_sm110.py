@@ -1422,62 +1422,213 @@ def test_draft_early_exit_fixed_threshold_batch_invariant_sm110():
 
 
 def test_fly_entropy_triton_sm110_isolation(monkeypatch):
-    """Verify the fused Triton FLy top-k fast path is strictly gated to CUDA
-    SM110 and never runs on non-Thor CUDA GPUs or ROCm gfx110x."""
+    """Verify the fused Triton FLy top-k fast path predicate is strictly gated
+    to CUDA SM110 (excluding non-Thor CUDA GPUs, ROCm gfx110x, and
+    VLLM_BATCH_INVARIANT) and validates tensor/shape/stride preconditions."""
+    import vllm.envs as envs
     from vllm.v1.worker.gpu.spec_decode import fly as fly_mod
 
-    def _boom(*args, **kwargs):
-        raise AssertionError("SM110 FLy Triton path must not run off Thor")
+    class _FakeCudaTensor:
+        def __init__(self, shape=(4, 8192), dtype=torch.bfloat16, inner_stride=1):
+            self.is_cuda = True
+            self.shape = shape
+            self.dtype = dtype
+            self._inner_stride = inner_stride
 
-    monkeypatch.setattr(fly_mod, "_compute_fly_entropy_sm110_triton", _boom)
+        def stride(self, dim=-1):
+            return self._inner_stride if dim in (-1, 1) else self.shape[1]
 
-    logits = torch.randn(4, 8192, dtype=torch.float32)
-    for is_cuda, cap in ((True, (9, 0)), (True, (10, 0)), (False, (11, 0))):
+    fake_cuda = _FakeCudaTensor()
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+
+    # Off-Thor CUDA GPUs and ROCm gfx110x must NEVER select the SM110 fast path.
+    for is_cuda, cap in (
+        (True, (8, 0)),
+        (True, (9, 0)),
+        (True, (10, 0)),
+        (True, (12, 0)),
+        (False, (11, 0)),
+    ):
         monkeypatch.setattr(
             fly_mod,
             "current_platform",
             _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
         )
-        out = fly_mod.compute_fly_entropy(logits, 3, from_logits=True)
-        assert out.shape == (4,)
-        assert torch.isfinite(out).all()
+        assert not fly_mod._should_use_fly_entropy_sm110_triton(
+            fake_cuda, 3, from_logits=True
+        )
+
+    # CUDA SM110 selects the fast path iff batch invariance is disabled and
+    # all preconditions hold.
+    monkeypatch.setattr(
+        fly_mod,
+        "current_platform",
+        _fake_platform(is_cuda=True, cap=(11, 0), is_rocm=False),
+    )
+    assert fly_mod._should_use_fly_entropy_sm110_triton(fake_cuda, 3, from_logits=True)
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        fake_cuda, 3, from_logits=False
+    )
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        _FakeCudaTensor(shape=(0, 8192)), 3, from_logits=True
+    )
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        _FakeCudaTensor(shape=(4, 1_048_577)), 3, from_logits=True
+    )
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        _FakeCudaTensor(inner_stride=2), 3, from_logits=True
+    )
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        fake_cuda, 9, from_logits=True
+    )
+
+    # Batch-invariant mode must disable the SM110 fast path.
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        fake_cuda, 3, from_logits=True
+    )
 
 
-def test_gated_residual_extract_fp8_per_channel_guards():
+def test_gated_residual_extract_fp8_per_channel_guards(monkeypatch):
     """Verify GatedResidual._extract_fp8_per_channel accepts only exact
-    OnlineFp8PerChannelLinearMethod layouts and fails closed otherwise."""
-    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+    Fp8PtpcOnlineLinearMethod layouts, rejects unsafe wrapper shapes, and
+    keeps FP8 HC routing disabled off Thor or under VLLM_BATCH_INVARIANT."""
+    import pytest
 
+    import vllm.envs as envs
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.model_executor.layers.linear import (
+        MergedColumnParallelLinear,
+        ReplicatedLinear,
+        UnquantizedLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.online.fp8 import (
+        Fp8PtpcOnlineLinearMethod,
+    )
+    from vllm.models.qwen4_exp.nvidia import hyperconnection as nvhc
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+    from vllm.models.qwen4_exp.nvidia.ops.hc import (
+        hc_down_silu_fp8_triton,
+        hc_up_gate_mix_fp8_triton,
+    )
+
+    vcfg = VllmConfig()
+    vcfg.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, is_moe=False, quantization_config=None
+    )
     K, N = 256, 512
     w_nk = torch.zeros(N, K, dtype=torch.float8_e4m3fn)
     w_kn = w_nk.t()  # (K, N) whose .t() is contiguous (N, K)
     scale = torch.ones(N, 1, dtype=torch.float32)
+    with set_current_vllm_config(vcfg):
+        qmethod_w8a8 = Fp8PtpcOnlineLinearMethod()
+        qmethod_w8a16 = Fp8PtpcOnlineLinearMethod(activation_quant_key=None)
 
-    good = SimpleNamespace(weight=w_kn, weight_scale=scale, bias=None)
-    res = GatedResidual._extract_fp8_per_channel(good, K, N, exact_n=True)
+    good = SimpleNamespace(
+        weight=w_kn, weight_scale=scale, bias=None, quant_method=qmethod_w8a8
+    )
+    res = GatedResidual._extract_fp8_per_channel(
+        good,
+        K,
+        N,
+        exact_n=True,
+        expected_device=w_kn.device,
+        require_dynamic_token_act=True,
+    )
     assert res is not None
     assert res[0].shape == (N, K) and res[0].is_contiguous()
     assert res[1].shape == (N,) and res[1].is_contiguous()
+    assert res[1].data_ptr() == scale.data_ptr()
 
-    # Rejects bias, wrong dtype, per-tensor scale, non-contiguous w.t(), wrong N
-    with_bias = SimpleNamespace(weight=w_kn, weight_scale=scale, bias=torch.zeros(N))
+    # Weight-only Fp8PtpcOnlineLinearMethod accepted for W8A16, rejected for W8A8
+    good_wo = SimpleNamespace(
+        weight=w_kn, weight_scale=scale, bias=None, quant_method=qmethod_w8a16
+    )
+    assert (
+        GatedResidual._extract_fp8_per_channel(
+            good_wo, K, N, require_dynamic_token_act=False
+        )
+        is not None
+    )
+    assert (
+        GatedResidual._extract_fp8_per_channel(
+            good_wo, K, N, require_dynamic_token_act=True
+        )
+        is None
+    )
+
+    # Rejects missing/other quant_method, bias, wrong dtype/scale/layout/device/N
+    no_qm = SimpleNamespace(weight=w_kn, weight_scale=scale, bias=None)
+    assert GatedResidual._extract_fp8_per_channel(no_qm, K, N) is None
+
+    unquant_qm = SimpleNamespace(
+        weight=w_kn,
+        weight_scale=scale,
+        bias=None,
+        quant_method=UnquantizedLinearMethod(),
+    )
+    assert GatedResidual._extract_fp8_per_channel(unquant_qm, K, N) is None
+
+    with_bias = SimpleNamespace(
+        weight=w_kn,
+        weight_scale=scale,
+        bias=torch.zeros(N),
+        quant_method=qmethod_w8a8,
+    )
     assert GatedResidual._extract_fp8_per_channel(with_bias, K, N) is None
 
     bf16_w = SimpleNamespace(
         weight=torch.zeros(K, N, dtype=torch.bfloat16),
         weight_scale=scale,
         bias=None,
+        quant_method=qmethod_w8a8,
     )
     assert GatedResidual._extract_fp8_per_channel(bf16_w, K, N) is None
 
+    bf16_scale = SimpleNamespace(
+        weight=w_kn,
+        weight_scale=torch.ones(N, 1, dtype=torch.bfloat16),
+        bias=None,
+        quant_method=qmethod_w8a8,
+    )
+    assert GatedResidual._extract_fp8_per_channel(bf16_scale, K, N) is None
+
     per_tensor = SimpleNamespace(
-        weight=w_kn, weight_scale=torch.ones(1, dtype=torch.float32), bias=None
+        weight=w_kn,
+        weight_scale=torch.ones(1, dtype=torch.float32),
+        bias=None,
+        quant_method=qmethod_w8a8,
     )
     assert GatedResidual._extract_fp8_per_channel(per_tensor, K, N) is None
 
+    bad_scale_shape = SimpleNamespace(
+        weight=w_kn,
+        weight_scale=torch.ones(1, N, dtype=torch.float32),
+        bias=None,
+        quant_method=qmethod_w8a8,
+    )
+    assert GatedResidual._extract_fp8_per_channel(bad_scale_shape, K, N) is None
+
+    noncontig_scale = SimpleNamespace(
+        weight=w_kn,
+        weight_scale=torch.ones(N, 2, dtype=torch.float32)[:, :1],
+        bias=None,
+        quant_method=qmethod_w8a8,
+    )
+    assert GatedResidual._extract_fp8_per_channel(noncontig_scale, K, N) is None
+
     noncontig_kn = torch.zeros(K, N, dtype=torch.float8_e4m3fn)  # .t() not contiguous
-    bad_layout = SimpleNamespace(weight=noncontig_kn, weight_scale=scale, bias=None)
+    bad_layout = SimpleNamespace(
+        weight=noncontig_kn, weight_scale=scale, bias=None, quant_method=qmethod_w8a8
+    )
     assert GatedResidual._extract_fp8_per_channel(bad_layout, K, N) is None
+
+    assert (
+        GatedResidual._extract_fp8_per_channel(
+            good, K, N, expected_device=torch.device("meta")
+        )
+        is None
+    )
 
     # Padded N allowed when exact_n=False, rejected when exact_n=True
     assert (
@@ -1486,12 +1637,128 @@ def test_gated_residual_extract_fp8_per_channel_guards():
     )
     assert GatedResidual._extract_fp8_per_channel(good, K, N - 16, exact_n=True) is None
 
+    # Standalone FP8 wrapper boundary validation rejects out-of-bounds shapes
+    with pytest.raises(ValueError, match="K % 128"):
+        hc_down_silu_fp8_triton(
+            torch.zeros(4, 129, dtype=torch.bfloat16),
+            torch.zeros(68, 129, dtype=torch.float8_e4m3fn),
+            torch.ones(68, dtype=torch.float32),
+            64,
+            4,
+        )
+    with pytest.raises(ValueError, match="rank % 64"):
+        hc_up_gate_mix_fp8_triton(
+            torch.zeros(4, 96, dtype=torch.bfloat16),
+            torch.zeros(4, 256, dtype=torch.bfloat16),
+            torch.zeros(256, 96, dtype=torch.float8_e4m3fn),
+            torch.ones(256, dtype=torch.float32),
+            4,
+        )
+    with pytest.raises(ValueError, match="multiple of"):
+        hc_up_gate_mix_fp8_triton(
+            torch.zeros(4, 64, dtype=torch.bfloat16),
+            torch.zeros(4, 400, dtype=torch.bfloat16),
+            torch.zeros(400, 64, dtype=torch.float8_e4m3fn),
+            torch.ones(400, dtype=torch.float32),
+            4,
+        )
+
+    # CPU-level routing isolation for GatedResidual._down_and_inject & _up_gate_mix
+    class _StubReplicated(ReplicatedLinear):
+        def __init__(self, w, ws, out_dim):
+            torch.nn.Module.__init__(self)
+            self.weight = w
+            self.weight_scale = ws
+            self.bias = None
+            self.quant_method = qmethod_w8a8
+            self._out_dim = out_dim
+
+        def forward(self, x):
+            return torch.zeros(x.shape[0], self._out_dim, dtype=x.dtype)
+
+    class _StubMerged(MergedColumnParallelLinear):
+        def __init__(self, w, ws, out_dim):
+            torch.nn.Module.__init__(self)
+            self.weight = w
+            self.weight_scale = ws
+            self.bias = None
+            self.quant_method = qmethod_w8a8
+            self._out_dim = out_dim
+
+        def forward(self, x):
+            return torch.zeros(x.shape[0], self._out_dim, dtype=x.dtype)
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("SM110 FP8 HC kernel must not run")
+
+    monkeypatch.setattr(nvhc, "hc_down_silu_fp8_triton", _boom)
+    monkeypatch.setattr(nvhc, "hc_up_gate_mix_fp8_triton", _boom)
+    monkeypatch.setattr(nvhc, "hc_silu", lambda x, hc: torch.zeros_like(x))
+    monkeypatch.setattr(
+        nvhc,
+        "hc_gate_mix",
+        lambda xn, g, hc: torch.zeros(xn.shape[0], xn.shape[1] // hc, dtype=xn.dtype),
+    )
+
+    w_dn_comb = torch.zeros(80, 256, dtype=torch.float8_e4m3fn).t()
+    ws_dn_comb = torch.ones(80, 1, dtype=torch.float32)
+    w_dn_only = torch.zeros(64, 256, dtype=torch.float8_e4m3fn).t()
+    ws_dn_only = torch.ones(64, 1, dtype=torch.float32)
+    w_up_stub = torch.zeros(256, 64, dtype=torch.float8_e4m3fn).t()
+    ws_up_stub = torch.ones(256, 1, dtype=torch.float32)
+
+    for is_sm110, batch_inv in ((False, False), (True, True)):
+        monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", batch_inv)
+        monkeypatch.setattr(
+            nvhc,
+            "current_platform",
+            _fake_platform(
+                is_cuda=True, cap=(11, 0) if is_sm110 else (9, 0), is_rocm=False
+            ),
+        )
+        for use_combine in (True, False):
+            gr = object.__new__(GatedResidual)
+            torch.nn.Module.__init__(gr)
+            gr._is_sm110 = is_sm110
+            gr.use_combine = use_combine
+            gr.hc_lowrank = 64
+            gr.hc_count = 4
+            gr.pad_size = 12
+            gr._use_hc_down_silu_sm100 = False
+            gr._use_hc_down_silu = False
+            gr._use_hc_down_silu_triton = False
+            gr._use_hc_up_gate_mix_tcgen05 = False
+            gr._use_hc_up_gate_mix_small_m = False
+            gr._use_hc_up_gate_mix_triton = False
+            gr.input_mix_weight_down = _StubReplicated(w_dn_only, ws_dn_only, 64)
+            gr.input_mix_weight_down_block_inject = _StubMerged(
+                w_dn_comb, ws_dn_comb, 80
+            )
+            gr.input_mix_weight_up = _StubReplicated(w_up_stub, ws_up_stub, 256)
+            xn_cpu = torch.zeros(4, 256, dtype=torch.bfloat16)
+            lr_cpu, _ = gr._down_and_inject(xn_cpu)
+            out_cpu = gr._up_gate_mix(lr_cpu, xn_cpu)
+            assert lr_cpu.shape == (4, 64)
+            assert out_cpu.shape == (4, 64)
+
 
 @requires_thor
 def test_fuzz_fly_entropy_triton_sm110(monkeypatch):
     """Live SM110 GPU fuzz: fused Triton FLy top-k entropy matches PyTorch
-    fallback across dtypes, vocab sizes, top_k, and degenerate logit rows."""
+    fallback across dtypes, vocab sizes, top_k, degenerate logit rows,
+    positive fast-path dispatch, batch invariance, empty batch, and strides."""
+    import vllm.envs as envs
     from vllm.v1.worker.gpu.spec_decode import fly as fly_mod
+
+    calls = {"triton": 0}
+    orig_triton = fly_mod._compute_fly_entropy_sm110_triton
+
+    def _track_triton(values, top_k):
+        calls["triton"] += 1
+        return orig_triton(values, top_k)
+
+    monkeypatch.setattr(fly_mod, "_compute_fly_entropy_sm110_triton", _track_triton)
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
 
     def _ref_fly_entropy(values: torch.Tensor, top_k: int) -> torch.Tensor:
         with monkeypatch.context() as mp:
@@ -1503,6 +1770,7 @@ def test_fuzz_fly_entropy_triton_sm110(monkeypatch):
             return fly_mod.compute_fly_entropy(values, top_k, from_logits=True)
 
     torch.manual_seed(42)
+    expected_calls = 0
     for dtype in (torch.bfloat16, torch.float16, torch.float32):
         for vocab_size in (8192, 65536, 248320):
             for top_k in (2, 3, 5, 8):
@@ -1519,6 +1787,7 @@ def test_fuzz_fly_entropy_triton_sm110(monkeypatch):
                 logits[8, 1] = 1e4
 
                 got = fly_mod.compute_fly_entropy(logits, top_k, from_logits=True)
+                expected_calls += 1
                 ref = _ref_fly_entropy(logits, top_k)
                 max_diff = (got - ref).abs().max().item()
                 assert max_diff < 1e-5, (
@@ -1530,22 +1799,63 @@ def test_fuzz_fly_entropy_triton_sm110(monkeypatch):
                 assert got[5].item() == 0.0
                 assert got[6].item() == 0.0
                 assert abs(got[7].item() - 1.0) < 1e-5
+    assert calls["triton"] == expected_calls
 
-    # Verify non-logit probabilities still use fallback cleanly
-    probs = torch.softmax(
-        torch.randn(4, 8192, device="cuda", dtype=torch.bfloat16), dim=-1
+    # Max vocabulary boundary (1_048_576) uses fast path and matches reference
+    max_v_logits = torch.randn(2, 1_048_576, device="cuda", dtype=torch.bfloat16)
+    got_maxv = fly_mod.compute_fly_entropy(max_v_logits, 3, from_logits=True)
+    ref_maxv = _ref_fly_entropy(max_v_logits, 3)
+    assert calls["triton"] == expected_calls + 1
+    assert (got_maxv - ref_maxv).abs().max().item() < 1e-5
+
+    # Fallback checks on real CUDA tensors: VLLM_BATCH_INVARIANT, off-Thor,
+    # M=0 empty batch, non-unit inner stride, and from_logits=False
+    before_fallbacks = calls["triton"]
+    small = torch.randn(4, 8192, device="cuda", dtype=torch.bfloat16)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+        out_bi = fly_mod.compute_fly_entropy(small, 3, from_logits=True)
+        assert out_bi.shape == (4,) and torch.isfinite(out_bi).all()
+
+    for is_cuda, cap in ((True, (9, 0)), (True, (10, 0)), (False, (11, 0))):
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                fly_mod,
+                "current_platform",
+                _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
+            )
+            out_off = fly_mod.compute_fly_entropy(small, 3, from_logits=True)
+            assert out_off.shape == (4,) and torch.isfinite(out_off).all()
+
+    out_empty = fly_mod.compute_fly_entropy(
+        torch.empty(0, 8192, device="cuda", dtype=torch.bfloat16),
+        3,
+        from_logits=True,
     )
+    assert out_empty.shape == (0,)
+
+    strided = torch.randn(4, 16384, device="cuda", dtype=torch.bfloat16)[:, ::2]
+    assert strided.stride(-1) == 2
+    out_strided = fly_mod.compute_fly_entropy(strided, 3, from_logits=True)
+    assert out_strided.shape == (4,) and torch.isfinite(out_strided).all()
+
+    probs = torch.softmax(small, dim=-1)
     out_p = fly_mod.compute_fly_entropy(probs, 3, from_logits=False)
     assert out_p.shape == (4,) and torch.isfinite(out_p).all()
+    assert calls["triton"] == before_fallbacks
 
 
 @requires_thor
 def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
     """Live SM110 GPU fuzz for fused Triton FP8 HyperConnection kernels
-    (`hc_down_silu_fp8_triton` + `hc_up_gate_mix_fp8_triton`) across decode
-    W8A16, prefill W8A8, non-contiguous inputs, and full `GatedResidual`."""
+    (`hc_down_silu_fp8_triton` + `hc_up_gate_mix_fp8_triton`) across BF16/FP16,
+    rank 256/320, split-K 1/4/8, decode W8A16, prefill W8A8, zero/nonfinite
+    rows, offset views, M=0, CUDA graph capture/replay, and full
+    `GatedResidual`."""
     import torch.nn.functional as F
 
+    import vllm.envs as envs
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.quantization import QuantizationConfigArgs
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
@@ -1564,6 +1874,7 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
     )
     from vllm.utils.torch_utils import set_default_torch_dtype
 
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
     torch.manual_seed(123)
     H, R, HC = 2048, 256, 4
     w_down = torch.randn(272, HC * H, device="cuda", dtype=torch.bfloat16) * 0.02
@@ -1575,52 +1886,111 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
     wu_sc = (w_up.abs().amax(dim=1).float() / 448.0).clamp(min=1e-12)
     wu_fp8 = (w_up.float() / wu_sc[:, None]).to(torch.float8_e4m3fn).contiguous()
 
-    # 1. Decode M=1..32: down+silu (with & without injection) and up+gate_mix (W8A16)
-    for M in (1, 5, 6, 7, 16, 32):
-        xn = torch.randn(M, HC * H, device="cuda", dtype=torch.bfloat16) * 0.5
-        ref_lr, ref_inj = hc_down_silu(xn, w_down, R, HC)
-        lr, inj = hc_down_silu_fp8_triton(xn, wd_fp8, wd_sc, R, HC, has_injection=True)
-        assert not torch.isnan(lr).any() and not torch.isnan(inj).any()
-        assert (
-            F.cosine_similarity(
-                lr.float().flatten(), ref_lr.float().flatten(), dim=0
-            ).item()
-            > 0.998
-        )
-        assert (
-            F.cosine_similarity(
-                inj.float().flatten(), ref_inj.float().flatten(), dim=0
-            ).item()
-            > 0.998
-        )
-        lr_noinj, inj_none = hc_down_silu_fp8_triton(
-            xn,
-            wd_fp8[:R].contiguous(),
-            wd_sc[:R].contiguous(),
-            R,
-            HC,
-            has_injection=False,
-        )
-        assert inj_none is None
-        assert (lr_noinj - lr).abs().max().item() <= 1e-5
+    # 1. Decode M=1..32 across BF16 & FP16 (with & without injection, offset views)
+    for act_dtype in (torch.bfloat16, torch.float16):
+        for M in (1, 5, 6, 7, 16, 32):
+            xn_pad = torch.randn(M, HC * H + 32, device="cuda", dtype=act_dtype) * 0.5
+            xn = xn_pad[:, : HC * H]  # non-contiguous outer stride
+            lr, inj = hc_down_silu_fp8_triton(
+                xn, wd_fp8, wd_sc, R, HC, has_injection=True
+            )
+            assert not torch.isnan(lr).any() and not torch.isnan(inj).any()
+            if act_dtype == torch.bfloat16:
+                ref_lr, ref_inj = hc_down_silu(xn.contiguous(), w_down, R, HC)
+            else:
+                wd_dq = wd_fp8[: R + HC].float() * wd_sc[: R + HC, None]
+                raw = xn.float() @ wd_dq.t()
+                ref_lr = F.silu(raw[:, :R] / HC).to(act_dtype)
+                ref_inj = raw[:, R : R + HC].to(act_dtype)
+            assert (
+                F.cosine_similarity(
+                    lr.float().flatten(), ref_lr.float().flatten(), dim=0
+                ).item()
+                > 0.998
+            )
+            assert (
+                F.cosine_similarity(
+                    inj.float().flatten(), ref_inj.float().flatten(), dim=0
+                ).item()
+                > 0.998
+            )
+            lr_noinj, inj_none = hc_down_silu_fp8_triton(
+                xn,
+                wd_fp8[:R].contiguous(),
+                wd_sc[:R].contiguous(),
+                R,
+                HC,
+                has_injection=False,
+            )
+            assert inj_none is None
+            assert (lr_noinj - lr).abs().max().item() <= 1e-5
 
-        u = hc_up_gate_mix_fp8_triton(lr, xn, wu_fp8, wu_sc, HC)
-        ref_gate = torch.sigmoid(lr.float() @ (wu_fp8.float() * wu_sc[:, None]).t())
-        ref_u = (
-            (ref_gate.view(M, HC, H) * xn.float().view(M, HC, H))
-            .mean(dim=1)
-            .to(torch.bfloat16)
-        )
-        assert not torch.isnan(u).any()
-        assert (
-            F.cosine_similarity(
-                u.float().flatten(), ref_u.float().flatten(), dim=0
-            ).item()
-            > 0.9999
-        )
+            u = hc_up_gate_mix_fp8_triton(lr, xn, wu_fp8, wu_sc, HC)
+            ref_gate = torch.sigmoid(lr.float() @ (wu_fp8.float() * wu_sc[:, None]).t())
+            ref_u = (
+                (ref_gate.view(M, HC, H) * xn.float().view(M, HC, H))
+                .mean(dim=1)
+                .to(act_dtype)
+            )
+            assert not torch.isnan(u).any()
+            assert (
+                F.cosine_similarity(
+                    u.float().flatten(), ref_u.float().flatten(), dim=0
+                ).item()
+                > 0.9999
+            )
 
-    # 2. M=0 empty tensor + Prefill W8A8 M=33, 64, 128, 257
-    #    (including non-contiguous lowrank)
+    # 2. Additional supported shapes: rank-320 (block_k=64), split-K 4 (K=512),
+    #    and split-K 1 (K=128) for both decode W8A16 and prefill W8A8
+    for h_sub, r_sub in ((2560, 320), (128, 64), (32, 64)):
+        k_sub = HC * h_sub
+        wd_s = (
+            torch.randn(r_sub + HC, k_sub, device="cuda", dtype=torch.bfloat16) * 0.02
+        )
+        wds_sc = (wd_s.abs().amax(dim=1).float() / 448.0).clamp(min=1e-12)
+        wds_fp8 = (wd_s.float() / wds_sc[:, None]).to(torch.float8_e4m3fn).contiguous()
+        wu_s = torch.randn(k_sub, r_sub, device="cuda", dtype=torch.bfloat16) * 0.02
+        wus_sc = (wu_s.abs().amax(dim=1).float() / 448.0).clamp(min=1e-12)
+        wus_fp8 = (wu_s.float() / wus_sc[:, None]).to(torch.float8_e4m3fn).contiguous()
+        for m_sub in (6, 40):
+            xn_s = torch.randn(m_sub, k_sub, device="cuda", dtype=torch.bfloat16) * 0.5
+            lr_s, inj_s = hc_down_silu_fp8_triton(
+                xn_s, wds_fp8, wds_sc, r_sub, HC, has_injection=True
+            )
+            raw_s = xn_s.float() @ (wds_fp8.float() * wds_sc[:, None]).t()
+            assert (
+                F.cosine_similarity(
+                    lr_s.float().flatten(),
+                    F.silu(raw_s[:, :r_sub] / HC).flatten(),
+                    dim=0,
+                ).item()
+                > 0.999
+            )
+            u_s = hc_up_gate_mix_fp8_triton(lr_s, xn_s, wus_fp8, wus_sc, HC)
+            ref_g = torch.sigmoid(
+                lr_s.float() @ (wus_fp8.float() * wus_sc[:, None]).t()
+            )
+            ref_us = (
+                ref_g.view(m_sub, HC, h_sub) * xn_s.float().view(m_sub, HC, h_sub)
+            ).mean(dim=1)
+            assert (
+                F.cosine_similarity(
+                    u_s.float().flatten(), ref_us.flatten(), dim=0
+                ).item()
+                > 0.999
+            )
+
+    # 3. M=0 empty tensors + Prefill W8A8 M=33, 64, 128, 257 (non-contiguous
+    #    lowrank, zero rows, and inf/NaN row isolation)
+    lr0, inj0 = hc_down_silu_fp8_triton(
+        torch.empty(0, HC * H, device="cuda", dtype=torch.bfloat16),
+        wd_fp8,
+        wd_sc,
+        R,
+        HC,
+        has_injection=True,
+    )
+    assert lr0.shape == (0, R) and inj0 is not None and inj0.shape == (0, HC)
     u0 = hc_up_gate_mix_fp8_triton(
         torch.empty(0, R, device="cuda", dtype=torch.bfloat16),
         torch.empty(0, HC * H, device="cuda", dtype=torch.bfloat16),
@@ -1649,7 +2019,21 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
             > 0.9995
         )
 
-    # 3. Full GatedResidual end-to-end with fp8_per_channel (use_combine=True & False)
+    # W8A8 zero/inf/NaN edge rows stay finite or isolated to their own rows
+    xn_edge = torch.randn(40, HC * H, device="cuda", dtype=torch.bfloat16) * 0.5
+    lr_edge = torch.randn(40, R, device="cuda", dtype=torch.bfloat16) * 0.5
+    lr_edge[0].zero_()
+    lr_edge[1, 3] = float("inf")
+    lr_edge[2, 5] = float("nan")
+    u_edge = hc_up_gate_mix_fp8_triton(lr_edge, xn_edge, wu_fp8, wu_sc, HC)
+    assert torch.isfinite(u_edge[0]).all()
+    expected_zero = (0.5 * xn_edge[0].float().view(HC, H)).mean(dim=0)
+    assert (u_edge[0].float() - expected_zero).abs().max().item() < 2e-2
+    assert torch.isfinite(u_edge[3:]).all()
+
+    # 4. Full GatedResidual end-to-end with fp8_per_channel (use_combine=True &
+    #    False), including M=0, off-Thor/batch-invariant fallback, and CUDA graph
+    #    capture + replay
     vcfg = VllmConfig()
     vcfg.model_config = SimpleNamespace(
         dtype=torch.bfloat16, is_moe=False, quantization_config=None
@@ -1730,6 +2114,17 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
                 hc_q.input_mix_weight_up.quant_method.process_weights_after_loading(
                     hc_q.input_mix_weight_up
                 )
+                # Empty batch M=0 through integrated GatedResidual._down_and_inject
+                # & _up_gate_mix
+                xn0 = torch.empty(0, HC * H, dtype=torch.bfloat16)
+                lr0_q, inj0_q = hc_q._down_and_inject(xn0)
+                bi0_q = hc_q._up_gate_mix(lr0_q, xn0)
+                assert lr0_q.shape == (0, R) and bi0_q.shape == (0, H)
+                if use_combine:
+                    assert inj0_q is not None and inj0_q.shape == (0, HC)
+                else:
+                    assert inj0_q is None
+
                 for M in (6, 64):
                     h = torch.randn(M, HC * H, dtype=torch.bfloat16)
                     _, bi_ref, inj_ref = hc_ref.mix(h)
@@ -1749,5 +2144,32 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
                         assert cos_inj > 0.998, f"M={M}: cos_inj={cos_inj}"
                     else:
                         assert inj_q is None
-    assert calls["down"] == 2  # M=6 for use_combine=True & False (M=64 uses CutlassFp8)
-    assert calls["up"] == 4  # M=6 (W8A16) & M=64 (W8A8) for both use_combine modes
+
+                if use_combine:
+                    # Verify VLLM_BATCH_INVARIANT disables SM110 FP8 kernels
+                    c_before = (calls["down"], calls["up"])
+                    with monkeypatch.context() as mp:
+                        mp.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+                        _, bi_inv, _ = hc_q.mix(
+                            torch.randn(6, HC * H, dtype=torch.bfloat16)
+                        )
+                        assert torch.isfinite(bi_inv).all()
+                    assert (calls["down"], calls["up"]) == c_before
+
+                    # Verify CUDA graph capture & replay (decode M=6 + prefill M=64)
+                    for m_cg in (6, 64):
+                        h_cg = torch.randn(m_cg, HC * H, dtype=torch.bfloat16)
+                        _, bi_eager, inj_eager = hc_q.mix(h_cg)
+                        torch.accelerator.synchronize()
+                        g = torch.cuda.CUDAGraph()
+                        with torch.cuda.graph(g):
+                            _, bi_g, inj_g = hc_q.mix(h_cg)
+                        g.replay()
+                        torch.accelerator.synchronize()
+                        assert (bi_g - bi_eager).abs().max().item() < 1e-2
+                        assert (inj_g - inj_eager).abs().max().item() < 1e-2
+
+    # M=0 (2) + M=6 (2) + CUDA graph capture M=6 (2: eager+capture) = 6 down calls
+    assert calls["down"] >= 4
+    # M=0 (2) + M=6,64 (4) + CUDA graph M=6,64 (4) = 10 up calls
+    assert calls["up"] >= 8

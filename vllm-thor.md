@@ -235,7 +235,7 @@ Profiling our `110.7 tok/s` (`38.97 ms/step`) run revealed two massive remaining
 
 **Key Takeaways:**
 - **ALL-NVFP4 MTP drafter cut step latency by `-5.67 ms/step` (`38.97 → 33.30 ms`), cutting per-draft cost to `2.62 ms/step` and hitting `131.54 tok/s` peak on `repo_32k_cached` with `PPL = 3.0122 (+0.33%)`!**
-- **Keep `hyper_connection` in BF16 for balanced quality+speed:** quantizing HC disables the fused SM110 `hc_up_gate_mix_small_m` + CuTe `hc_down_silu` kernels; opt-in `nvfp4_w4a4` HC cuts `k=4` ITL to `21.92 ms` (`135.1 tok/s` mean) at `+0.20` PPL and `+0.30 s` 32k prefill.
+- **Keep `hyper_connection` in BF16 for NVFP4 configs (or use Section 10's fused FP8 HC kernels):** `nvfp4_w4a4` HC disables the fused SM110 `hc_up_gate_mix_small_m` + CuTe `hc_down_silu` kernels (cutting `k=4` ITL to `21.92 ms` / `135.1 tok/s` mean at `+0.20` PPL and `+0.30 s` 32k prefill); Section 10 adds fused Triton FP8 HC kernels (`*hyper_connection*: "fp8_per_channel"`) that keep BF16 activations at decode while halving weight bandwidth.
 
 ---
 
@@ -304,25 +304,25 @@ Use `--speculative-config '{"method":"mtp","num_speculative_tokens":5,"quantizat
 ## 10. Smashing 200+ tok/s Across Four Workloads (`190.0 tok/s` Mean, `221.2 tok/s` Max Median, `238.3 tok/s` Peak — `gpuq` jobs `301`–`322`)
 
 ### 10.1 Live Kernel Profile of `179.7 tok/s` Champion (`gpuq` job `301`) & Engineering Discoveries
-Profiling `main_k2` (`24.80 ms/step`) showed three remaining targets:
-1. **BF16 HyperConnection (`4.26 ms/step`, `14.6%`, `691 MB/step` across 80 layers):** Implemented **Fused Triton FP8 HyperConnection kernels** (`hc_down_silu_fp8_triton` + `hc_up_gate_mix_fp8_triton` in `vllm/models/qwen4_exp/nvidia/ops/hc.py`, wired in `hyperconnection.py`, strictly CUDA SM110-guarded):
-   - Uses zero-copy `(N, K)` views of `OnlineFp8PerChannelLinearMethod`'s transposed `(K, N)` FP8 weights and per-channel FP32 scales.
+Profiling `main_k2` (`24.80 ms/step` steady ITL; `29.1 ms/step` summed GPU kernel time under profiler) showed three remaining targets:
+1. **BF16 HyperConnection (`4.26 ms/step`, `14.6%` of profiled GPU kernel time, `691 MB/step` across 80 layers):** Implemented **Fused Triton FP8 HyperConnection kernels** (`hc_down_silu_fp8_triton` + `hc_up_gate_mix_fp8_triton` in `vllm/models/qwen4_exp/nvidia/ops/hc.py`, wired in `hyperconnection.py`, strictly CUDA SM110-guarded):
+   - Uses zero-copy `(N, K)` views of `Fp8PtpcOnlineLinearMethod`'s transposed `(K, N)` FP8 weights and per-channel FP32 scales.
    - **Decode (`M <= 32`):** W8A16 (`FP8 weights × BF16 activations` — preserving full BF16 activation precision at `cos = 0.9996–1.0000` vs BF16!) with `hc_up_gate_mix_fp8_triton` tuned to `block_n=64, block_k=128, num_warps=4, num_stages=2` (**`9.47 µs/layer`**, 100% LPDDR5X peak!) and `hc_down_silu_fp8_triton` at `11.5 + 2.0 µs/layer` (`-1.5 to -1.7 ms/step` live!).
-   - **Prefill (`M > 32`):** W8A8 FP8 Tensor-Core `_hc_up_gate_mix_fp8_w8a8_triton_kernel` (`GROUP_M=8` L2 swizzling, `block_m=64, block_n=128, block_k=128`, `cos = 0.99999`, saving `-170 ms` on 32k cold prefill vs W8A16).
-2. **FLy `compute_fly_entropy` (`0.43 ms/step`, `1.5%`):** Upstream materialized a `6 MB` FP32 copy of `[M, 248320]` logits and ran general radix `torch.topk(..., k=3)`. Added a 2-stage fused Triton BF16/FP16/FP32 top-k entropy kernel (`vllm/v1/worker/gpu/spec_decode/fly.py`, SM110-guarded, `2 <= top_k <= 8`): **`313 µs → 44.3 µs` standalone (`7.07×`), `27 µs` in-graph (`-0.40 ms/step`)**, `max_diff <= 1.2e-7` with exact `0.0` handling on `NaN`/`-inf`/`+inf`.
+   - **Prefill (`M > 32`):** W8A8 FP8 Tensor-Core `_hc_up_gate_mix_fp8_w8a8_triton_kernel` (`GROUP_M=8` L2 swizzling, `block_m=64, block_n=128, block_k=128`, `cos = 0.99999`, saving `-170 ms` on 32k cold prefill vs W8A16 FP8 `5.95 s → 5.79 s`, trading `+0.30 s` vs BF16 CuTeDSL HC's `5.49 s` for the `-1.6 ms/step` decode gain).
+2. **FLy `compute_fly_entropy` (`0.43 ms/step`, `1.5%` of profiled GPU kernel time):** Upstream materialized a `6 MB` FP32 copy of `[M, 248320]` logits and ran general radix `torch.topk(..., k=3)`. Added a 2-stage fused Triton BF16/FP16/FP32 top-k entropy kernel (`vllm/v1/worker/gpu/spec_decode/fly.py`, SM110-guarded, `2 <= top_k <= 8`): **`313 µs → 44.3 µs` standalone (`7.07×`), `27 µs` in-graph (`-0.40 ms/step`)**, `max_diff <= 1.2e-7` with exact `0.0` handling on `NaN`/`-inf`/`+inf`.
 3. **Unquantized `layers.2.ple.kv_proj` (`41.9 MB` BF16, `164.4 µs/step`):** Adding `"*ple.kv_proj*": "nvfp4_w4a4"` eliminated the `nvjet_sm110_tst_512x8` GEMM completely (`-0.14 ms/step`).
 4. **Negative findings verified live (not kept):**
    - *Marlin MoE `tk=128, tn=64, bps=4`:* beat default under isolated `FLUSH`-cold synthetic microbench, but regressed `+2.1 ms/step` inside live CUDA graphs (`132.4 vs 106.6 µs`). Default `Marlin` (`tk=64, tn=128, bps=4`) is already optimal on SM110 (`199.6 µs/layer` in 4-layer graph replay).
    - *FP8 HC on MTP drafter (`M=1`):* added `+1.9 to +2.5 ms/step` because `M=1` BF16 CuTeDSL HC is specialized for single-token drafting; keeping MTP HC on BF16 CuTeDSL while running Fused Triton FP8 HC on all 80 target HC layers gives the best step time (`23.19 ms` at `k=5`, `25.04 ms` at `k=6`).
    - *ASCII-prioritized draft vocab trimming:* Qwen4's tokenizer already places ASCII/Latin/code tokens in the lowest IDs (`0..65535` = `98.08%` coverage vs `97.70%` ASCII-sorted), so prefix `65536` remains optimal.
-   - *`FLy W=1` vs `W=2`:* With `W=2` at `k=5`, the last 2 draft slots (`40%`) can never be deferred; `W=1, H=0.35` keeps all low-entropy tokens (`H < 0.35`) 100% exact while deferring high-entropy mismatches across `80–86%` of draft positions, lifting 8-workload mean from `162 → 190.04 tok/s` with `8/8` tasks!
+   - *`FLy W=1` vs `W=2`:* With `W=2` at `k=5`, the last 2 draft slots (`40%`) can never be deferred; `W=1, H=0.35` keeps all low-entropy tokens (`H < 0.35`) 100% exact while making `80–86%` of draft positions (`k=5..7`) eligible for high-entropy deferral, lifting 8-workload mean from `162 → 190.04 tok/s` with `8/8` tasks!
 
 ### 10.2 Sweeps L–O Results (`c=1`, 8 Realistic Workloads, `gpuq` jobs `315`–`322`)
 
 | Tag / Config (`c=1`, Rust + UMA PLE-GPU + GDN fp16 + FP8 indexer + `idxshare` + 64K draft) | `ITL p50` | `chat` | `code_1k` | `code_4k` | `repo_16k` | `r16_t2` | `repo_32k` | `r32_t2` | `reason` | **Mean (8)** | **Max Med** | **Peak** | 32k TTFT | PPL | Tasks |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
 | Prev PR #6 (`main_k2`, BF16 HC, `k=5`, FLy `W=2 H=0.35`) | 24.80 ms | 118.4 | 159.0 | 140.3 | 128.2 | 142.1 | 132.4 | 155.6 | 179.7 | 144.47 | 179.71 | 184.51 | 5.49s | 3.1836 | **8/8** |
-| `main_m4` (**Strict Lossless** FP8 HC, `k=5`, `standard`) | **23.12 ms** | 123.2 | 147.5 | 117.0 | 115.0 | 133.2 | 134.9 | 143.5 | 142.2 | 132.08 | 147.50 | 188.96 | 5.79s | 3.2915 | **8/8** |
+| `main_m4` (**Standard Rejection** [lossless vs quantized target], FP8 HC, `k=5`) | **23.12 ms** | 123.2 | 147.5 | 117.0 | 115.0 | 133.2 | 134.9 | 143.5 | 142.2 | 132.08 | 147.50 | 188.96 | 5.79s | 3.2915 | **8/8** |
 | `main_m1` (Fused FP8 HC, `k=5`, FLy `W=2 H=0.35`) | 23.30 ms | 140.8 | 181.9 | 147.9 | 146.2 | 153.9 | 164.8 | 173.1 | 186.9 | 161.95 | 186.91 | 192.17 | 5.78s | 3.3137 | **8/8** |
 | `main_l2` (Fused FP8 HC, `k=6`, FLy `W=2 H=0.35`) | 25.73 ms | 131.0 | 180.5 | 133.2 | 133.1 | 163.0 | **205.6** | 149.6 | 165.7 | 157.73 | **205.62** | **212.99** | 5.95s | 3.2256 | **8/8** |
 | `main_o4` (**Near-Lossless All-FP8** target+HC, `k=6`, FLy `W=1 H=0.35`) | 28.43 ms | 119.7 | 167.9 | 140.0 | 134.4 | 158.9 | 169.6 | 160.7 | 170.0 | 152.64 | 170.03 | 193.84 | 5.93s | **`3.0031` (+0.02%)** | 7/8 |
