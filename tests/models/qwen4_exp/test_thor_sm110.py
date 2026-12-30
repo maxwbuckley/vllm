@@ -939,6 +939,35 @@ def test_hc_explicit_target_quant_config_opt_in_isolation(monkeypatch):
     assert nvhc._hc_explicit_target_quant_config(regex_explicit, attn_down) is None
     assert nvhc._hc_explicit_target_quant_config(regex_explicit, mlp_up) is None
 
+    # Regex alternation whose broad branch matches a non-HC substring of the
+    # projection name (`attn.*weight.*`) must keep attention HC in BF16 while
+    # still opting in the explicitly named `mlp_up` projection.
+    regex_weight = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$"
+                r"|attn.*weight.*)": "nvfp4_w4a4",
+            }
+        )
+    )
+    regex_weight.packed_modules_mapping = packed
+    assert nvhc._hc_explicit_target_quant_config(regex_weight, mlp_up) is regex_weight
+    assert nvhc._hc_explicit_target_quant_config(regex_weight, attn_up) is None
+    assert nvhc._hc_explicit_target_quant_config(regex_weight, attn_down) is None
+
+    # Optional HC quantifier and fnmatch character-class spoofing must also
+    # stay BF16.
+    for spoof_pat in (
+        r"re:.*(?:hyper_connection)?.*attn.*",
+        r"re:.*attn.*(?:hyper_connection)?",
+        "*[hyper_connection]*",
+    ):
+        spoof_cfg = OnlineQuantizationConfig(
+            QuantizationConfigArgs(targets={spoof_pat: "nvfp4_w4a4"})
+        )
+        spoof_cfg.packed_modules_mapping = packed
+        assert nvhc._hc_explicit_target_quant_config(spoof_cfg, attn_up) is None
+
 
 def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
     from vllm import platforms
