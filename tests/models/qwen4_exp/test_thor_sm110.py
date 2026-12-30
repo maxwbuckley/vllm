@@ -906,67 +906,47 @@ def test_hc_explicit_target_quant_config_opt_in_isolation(monkeypatch):
     assert nvhc._hc_explicit_target_quant_config(mixed_targets, attn_up) is None
     assert nvhc._hc_explicit_target_quant_config(mixed_targets, attn_down) is None
 
-    # Regex alternation combining narrow HC branch + broad non-HC branch
-    # (`attn.*`) must NOT opt attention HC projections into quantization.
-    regex_mixed = OnlineQuantizationConfig(
+    # Explicit non-regex glob + unrelated `re:` target (including POSIX classes)
+    # opts in ONLY the explicitly targeted MLP HC projection; all `re:` targets
+    # keep HC projections in BF16.
+    mixed_glob_and_regex = OnlineQuantizationConfig(
         QuantizationConfigArgs(
             targets={
-                r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$|attn.*)": (
-                    "nvfp4_w4a4"
-                ),
+                "*mlp_hyper_connection.input_mix_weight_up": "nvfp4_w4a4",
+                r"re:model\.layers\.[[:digit:]]+\.attn.*": "fp8_per_channel",
             }
         )
     )
-    regex_mixed.packed_modules_mapping = packed
-    assert nvhc._hc_explicit_target_quant_config(regex_mixed, mlp_up) is regex_mixed
-    assert nvhc._hc_explicit_target_quant_config(regex_mixed, attn_up) is None
-    assert nvhc._hc_explicit_target_quant_config(regex_mixed, attn_down) is None
-
-    # Regex alternation combining explicit HC branch + non-matching specific
-    # layer (`self_attn.qkv_proj`) still opts in the named HC projection only.
-    regex_explicit = OnlineQuantizationConfig(
-        QuantizationConfigArgs(
-            targets={
-                r"re:.*(?:attn_hyper_connection\.input_mix_weight_up$"
-                r"|self_attn\.qkv_proj$)": "nvfp4_w4a4",
-            }
-        )
-    )
-    regex_explicit.packed_modules_mapping = packed
+    mixed_glob_and_regex.packed_modules_mapping = packed
     assert (
-        nvhc._hc_explicit_target_quant_config(regex_explicit, attn_up) is regex_explicit
+        nvhc._hc_explicit_target_quant_config(mixed_glob_and_regex, mlp_up)
+        is mixed_glob_and_regex
     )
-    assert nvhc._hc_explicit_target_quant_config(regex_explicit, attn_down) is None
-    assert nvhc._hc_explicit_target_quant_config(regex_explicit, mlp_up) is None
-
-    # Regex alternation whose broad branch matches a non-HC substring of the
-    # projection name (`attn.*weight.*`) must keep attention HC in BF16 while
-    # still opting in the explicitly named `mlp_up` projection.
-    regex_weight = OnlineQuantizationConfig(
-        QuantizationConfigArgs(
-            targets={
-                r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$"
-                r"|attn.*weight.*)": "nvfp4_w4a4",
-            }
-        )
+    assert nvhc._hc_explicit_target_quant_config(mixed_glob_and_regex, attn_up) is None
+    assert (
+        nvhc._hc_explicit_target_quant_config(mixed_glob_and_regex, attn_down) is None
     )
-    regex_weight.packed_modules_mapping = packed
-    assert nvhc._hc_explicit_target_quant_config(regex_weight, mlp_up) is regex_weight
-    assert nvhc._hc_explicit_target_quant_config(regex_weight, attn_up) is None
-    assert nvhc._hc_explicit_target_quant_config(regex_weight, attn_down) is None
 
-    # Optional HC quantifier and fnmatch character-class spoofing must also
-    # stay BF16.
-    for spoof_pat in (
+    # `re:` patterns (alternations, POSIX classes, optional HC quantifiers) and
+    # fnmatch bracket-class spoofing never opt HC projections into quantization.
+    for rejected_pat in (
+        r"re:model\.layers\.[[:digit:]]+\.attn.*",
+        r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$|attn.*)",
+        r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$|attn.*weight.*)",
+        r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$|model\.layers\.[[:digit:]]+\.attn.*)",
         r"re:.*(?:hyper_connection)?.*attn.*",
         r"re:.*attn.*(?:hyper_connection)?",
         "*[hyper_connection]*",
+        "*[]hyper_connection]*",
+        "*[!hyper_connection]*",
+        "*hyper_[x]connection*",
     ):
-        spoof_cfg = OnlineQuantizationConfig(
-            QuantizationConfigArgs(targets={spoof_pat: "nvfp4_w4a4"})
+        rejected_cfg = OnlineQuantizationConfig(
+            QuantizationConfigArgs(targets={rejected_pat: "nvfp4_w4a4"})
         )
-        spoof_cfg.packed_modules_mapping = packed
-        assert nvhc._hc_explicit_target_quant_config(spoof_cfg, attn_up) is None
+        rejected_cfg.packed_modules_mapping = packed
+        for proj in (mlp_up, attn_up, attn_down):
+            assert nvhc._hc_explicit_target_quant_config(rejected_cfg, proj) is None
 
 
 def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):

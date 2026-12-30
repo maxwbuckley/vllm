@@ -68,96 +68,19 @@ from .ops.hc import (
 _HC_EXPLICIT_TOKENS = ("hyper_connection", "input_mix_weight")
 
 
-def _subpattern_has_hc_literal(sub) -> bool:
-    """Return True if `sub` contains a contiguous literal run matching an
-    explicit HC identifier (`hyper_connection` or `input_mix_weight`)."""
-    import re._parser as re_parser
-
-    buf: list[str] = []
-    for op, av in sub:
-        if op is re_parser.LITERAL:
-            buf.append(chr(av))
-        else:
-            if buf:
-                literal = "".join(buf)
-                if any(tok in literal for tok in _HC_EXPLICIT_TOKENS):
-                    return True
-                buf.clear()
-    if buf:
-        literal = "".join(buf)
-        if any(tok in literal for tok in _HC_EXPLICIT_TOKENS):
-            return True
-    return False
-
-
-def _non_hc_subpattern(sub):
-    """Build a regex AST keeping only paths that do NOT force an explicit HC
-    literal. Returns None when every path through `sub` requires an HC literal."""
-    import re._parser as re_parser
-
-    if _subpattern_has_hc_literal(sub):
-        return None
-    out = re_parser.SubPattern(sub.state)
-    repeat_ops = (
-        re_parser.MAX_REPEAT,
-        re_parser.MIN_REPEAT,
-        re_parser.POSSESSIVE_REPEAT,
-    )
-    for op, av in sub:
-        if op is re_parser.BRANCH:
-            tag, branches = av
-            kept = []
-            for branch in branches:
-                pruned = _non_hc_subpattern(branch)
-                if pruned is not None:
-                    kept.append(pruned)
-            if not kept:
-                return None
-            out.append((op, (tag, kept)))
-        elif op is re_parser.SUBPATTERN:
-            group, add_flags, del_flags, inner = av
-            pruned = _non_hc_subpattern(inner)
-            if pruned is None:
-                return None
-            out.append((op, (group, add_flags, del_flags, pruned)))
-        elif op is re_parser.ATOMIC_GROUP:
-            pruned = _non_hc_subpattern(av)
-            if pruned is None:
-                return None
-            out.append((op, pruned))
-        elif op in repeat_ops:
-            min_r, max_r, inner = av
-            pruned = _non_hc_subpattern(inner)
-            if pruned is None:
-                if min_r >= 1:
-                    return None
-                # Zero-repetition path skips the HC subpattern.
-                continue
-            out.append((op, (min_r, max_r, pruned)))
-        else:
-            out.append((op, av))
-    return out
-
-
-def _pattern_explicitly_requires_hc(name: str, pat: str) -> bool:
-    """Return True iff `pat` can match `name` ONLY via a path that literally
-    requires `hyper_connection` or `input_mix_weight` (fail-closed to False)."""
+def _pattern_explicitly_requires_hc(pat: str) -> bool:
+    """Return True iff `pat` is an exact or fnmatch glob (never a `re:` regex)
+    containing a literal `hyper_connection` or `input_mix_weight` token outside
+    any `[...]` character class."""
     import re
-    import re._compiler as re_compiler
-    import re._parser as re_parser
 
     if pat.startswith("re:"):
-        try:
-            parsed = re_parser.parse(pat[3:])
-            non_hc = _non_hc_subpattern(parsed)
-            if non_hc is None:
-                return True
-            return re_compiler.compile(non_hc).match(name) is None
-        except Exception:
-            return False
-    # For exact/fnmatch patterns (no alternation/optionality), strip bracket
-    # expressions so `*[hyper_connection]*` cannot spoof a literal token.
+        return False
+    # Strip fnmatch bracket expressions (`[seq]`, `[!seq]`, `[]seq]`, `[!]seq]`)
+    # so character classes like `*[hyper_connection]*` cannot spoof literals.
     literal_skeleton = re.sub(r"\[!?\]?[^\]]*\]", "\0", pat)
+    if "[" in literal_skeleton:
+        return False
     return any(tok in literal_skeleton for tok in _HC_EXPLICIT_TOKENS)
 
 
@@ -167,11 +90,11 @@ def _hc_explicit_target_quant_config(
 ) -> QuantizationConfig | None:
     """On CUDA SM110 (Jetson AGX Thor), opt an individual HyperConnection
     projection into quantization only when `quantization_config.targets`
-    matches `layer_prefix` (and all of its fused shards) via patterns whose
-    matching paths strictly require a literal `hyper_connection` or
-    `input_mix_weight`. Non-Thor GPUs, ROCm, broad patterns (e.g. `*attn*` or
-    regex alternations with broad branches), and checkpoint-level schemes keep
-    the projection in BF16."""
+    matches `layer_prefix` (and all of its fused shards) via explicit
+    non-regex (`fnmatch`/exact) patterns naming `hyper_connection` or
+    `input_mix_weight`. Non-Thor GPUs, ROCm, `re:` regex targets, broad globs
+    (e.g. `*attn*`), and checkpoint-level schemes keep the projection in
+    BF16."""
     if quant_config is None or not is_cuda_sm110():
         return None
     online_cfg = getattr(quant_config, "online_quantization_config", None)
@@ -182,41 +105,22 @@ def _hc_explicit_target_quant_config(
     if not targets:
         return None
     from vllm.model_executor.layers.quantization.utils.config_utils import (
-        is_equal_or_regex_match,
+        find_matching_patterns,
     )
 
-    target_patterns = list(targets)
-    direct_matches = [
-        pat
-        for pat in target_patterns
-        if is_equal_or_regex_match(layer_prefix, pat, use_fnmatch=True)
-    ]
-    if direct_matches:
-        matched_pairs = [(layer_prefix, direct_matches)]
-    else:
-        fused_mapping = (
-            getattr(quant_config, "packed_modules_mapping", None)
-            or getattr(online_cfg, "packed_modules_mapping", None)
-            or {}
-        )
-        proj_name = layer_prefix.split(".")[-1]
-        if proj_name not in fused_mapping:
-            return None
-        matched_pairs = []
-        for shard_proj_name in fused_mapping[proj_name]:
-            shard_name = layer_prefix.replace(proj_name, shard_proj_name)
-            shard_matches = [
-                pat
-                for pat in target_patterns
-                if is_equal_or_regex_match(shard_name, pat, use_fnmatch=True)
-            ]
-            if not shard_matches:
-                return None
-            matched_pairs.append((shard_name, shard_matches))
-
+    fused_mapping = (
+        getattr(quant_config, "packed_modules_mapping", None)
+        or getattr(online_cfg, "packed_modules_mapping", None)
+        or {}
+    )
+    per_shard_matches = find_matching_patterns(
+        layer_prefix, targets, fused_mapping, use_fnmatch=True
+    )
+    if not per_shard_matches or any(len(m) == 0 for m in per_shard_matches):
+        return None
     if all(
-        all(_pattern_explicitly_requires_hc(name, pat) for pat in matches)
-        for name, matches in matched_pairs
+        all(_pattern_explicitly_requires_hc(pat) for pat in shard)
+        for shard in per_shard_matches
     ):
         return quant_config
     return None
