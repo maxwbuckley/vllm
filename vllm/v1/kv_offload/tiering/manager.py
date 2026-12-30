@@ -588,7 +588,7 @@ class TieringOffloadingManager(OffloadingManager):
         # Keys of in-flight promotions that have not claimed a primary slot.
         self._unallocated_promotion_keys: set[OffloadKey] = set()
         # Requests whose promotion failed to allocate primary slots
-        # atleast once. Request discarded in _maybe_finalize_request.
+        # at least once. Request discarded in _maybe_finalize_request.
         self._promotion_failed_requests: set[str] = set()
 
     @override

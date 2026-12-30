@@ -171,9 +171,7 @@ def test_registered_host_alloc_handles_register_failure_without_buffer_error(
     )
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: True)
     monkeypatch.setattr(host_memory, "register_host_range", lambda ptr, n: 2)
-    monkeypatch.setattr(
-        host_memory, "host_error_text", lambda err: f"mock error {err}"
-    )
+    monkeypatch.setattr(host_memory, "host_error_text", lambda err: f"mock error {err}")
     # Must return None cleanly rather than raising BufferError on mmap.close().
     assert host_memory.alloc_registered_host_cpu_tensor((4, 16), torch.int32) is None
 
@@ -184,9 +182,7 @@ def test_registered_host_unregister_failure_retains_mapping(monkeypatch):
     before = len(host_memory._LEAKED_REGISTERED_MAPPINGS)
     monkeypatch.setattr(torch.cuda, "is_initialized", lambda: False)
     monkeypatch.setattr(host_memory, "unregister_host_range", lambda ptr: 7)
-    monkeypatch.setattr(
-        host_memory, "host_error_text", lambda err: f"mock error {err}"
-    )
+    monkeypatch.setattr(host_memory, "host_error_text", lambda err: f"mock error {err}")
     sentinel = object()
     host_memory._unregister_registered_mmap(sentinel, 0x1000)  # type: ignore[arg-type]
     assert len(host_memory._LEAKED_REGISTERED_MAPPINGS) == before + 1
@@ -225,7 +221,7 @@ def test_sm110_l2_cached_uva_buffer_coherency_views_and_growth():
         del buf
         gc.collect()
         gpu_view.add_(1)
-        torch.cuda.synchronize()
+        torch.accelerator.synchronize()
         assert torch.equal(gpu_view.cpu(), vals + 1)
         del gpu_view, raw
 
@@ -241,6 +237,6 @@ def test_sm110_l2_cached_uva_buffer_coherency_views_and_growth():
         src = torch.arange(n, dtype=torch.int32)
         uva = pool.copy_to_uva(src)
         assert torch.equal(uva.cpu(), src)
-    torch.cuda.synchronize()
+    torch.accelerator.synchronize()
     del pool
     gc.collect()

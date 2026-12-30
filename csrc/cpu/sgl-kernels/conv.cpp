@@ -744,7 +744,7 @@ at::Tensor causal_conv1d_fwd_cpu(
     }
   }
 
-// IMPORTANT: To make the kernal compatible with vLLM KV cache layout 
+// IMPORTANT: To make the kernel compatible with vLLM KV cache layout
   const int64_t conv_state_slot_stride = conv_states.has_value() ? conv_states->stride(0) : 0;
   const int64_t num_cache_lines = conv_states.has_value() ? conv_states->size(0) : 0;
 
@@ -926,7 +926,7 @@ at::Tensor causal_conv1d_update_cpu(
     conv_states.copy_(conv_states_copy);
   }
 
-  // IMPORTANT: To make the kernal compatible with vLLM KV cache layout 
+  // IMPORTANT: To make the kernel compatible with vLLM KV cache layout
   int64_t conv_state_slot_stride = conv_states.stride(0);
   at::Tensor out = at::empty_like(x);
   AT_DISPATCH_REDUCED_FLOATING_TYPES(scalar_type, "causal_conv1d_update_kernel_impl", [&] {

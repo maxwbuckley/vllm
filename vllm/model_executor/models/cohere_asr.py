@@ -3180,7 +3180,7 @@ class CohereAsrForConditionalGeneration(
         # sentencepiece tokenizer which needs "▁" as the first token
         # (which is different from "_") and encode("▁ABC") ignores the first token
         # so the prompt_text is unreliable. However, prompt_token_ids can be used
-        # to get prompt_text but it wont have the first token "▁".
+        # to get prompt_text but it won't have the first token "▁".
         prompt_token_ids = cls._get_default_prompt_token_ids(
             tokenizer,
             model_config,

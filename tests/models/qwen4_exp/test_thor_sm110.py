@@ -189,9 +189,7 @@ def test_mtp_override_strictly_noop_on_non_thor_gpus(monkeypatch, cap):
         quantized_layers={},
         get_name=lambda: "modelopt_mixed",
     )
-    monkeypatch.setattr(
-        mtp, "current_platform", _fake_platform(is_cuda=True, cap=cap)
-    )
+    monkeypatch.setattr(mtp, "current_platform", _fake_platform(is_cuda=True, cap=cap))
     monkeypatch.setattr(mtp, "get_draft_quant_config", lambda vc: fake_ckpt_qc)
     monkeypatch.setattr(mtp, "configure_quant_config", lambda qc, cls: None)
 
@@ -318,8 +316,7 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
         _fake_platform(is_cuda=False, cap=(11, 0), is_rocm=True),
     )
     assert (
-        onvfp4.Nvfp4OnlineMoEMethod.default_activation_quant_key()
-        == kNvfp4DynamicToken
+        onvfp4.Nvfp4OnlineMoEMethod.default_activation_quant_key() == kNvfp4DynamicToken
     )
     method_rocm = onvfp4.Nvfp4OnlineMoEMethod(moe=SimpleNamespace())
     assert seen_calls == [kNvfp4DynamicToken]
@@ -332,6 +329,8 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
     from vllm.model_executor.layers.quantization import modelopt
     from vllm.model_executor.layers.quantization.online import (
         base as obase,
+    )
+    from vllm.model_executor.layers.quantization.online import (
         loading as oloading,
     )
 
@@ -386,9 +385,7 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
 def test_fa4_fp8_kv_gate_sm110_and_non_thor(monkeypatch):
     from vllm.v1.attention.backends import fa_utils
 
-    monkeypatch.setattr(
-        fa_utils, "get_flash_attn_version", lambda **kw: 4
-    )
+    monkeypatch.setattr(fa_utils, "get_flash_attn_version", lambda **kw: 4)
 
     monkeypatch.setattr(
         fa_utils, "current_platform", _fake_platform(is_cuda=True, cap=(11, 0))
@@ -481,8 +478,7 @@ def test_fuzz_hc_kernels_sm110():
     for m in (1, 2):
         xn = torch.randn(m, hd, device="cuda", dtype=torch.bfloat16) * 0.5
         w_down = (
-            torch.randn(rank + hc_count, hd, device="cuda", dtype=torch.bfloat16)
-            * 0.02
+            torch.randn(rank + hc_count, hd, device="cuda", dtype=torch.bfloat16) * 0.02
         )
         lr, inj = hc_down_silu(xn, w_down, rank, hc_count)
         full = F.linear(xn, w_down)
@@ -611,15 +607,9 @@ def test_fuzz_fa4_fp8_sm110():
         (1024, 128, (1.25, 0.50, 1.80)),
         (512, 256, (0.60, 0.80, 1.15)),
     ):
-        q = (torch.randn(1, seqlen, 8, d, device="cuda") * 0.5).to(
-            torch.float8_e4m3fn
-        )
-        k = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(
-            torch.float8_e4m3fn
-        )
-        v = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(
-            torch.float8_e4m3fn
-        )
+        q = (torch.randn(1, seqlen, 8, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        k = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        v = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
         q_descale = torch.full((1, 2), dq, device="cuda", dtype=torch.float32)
         k_descale = torch.full((1, 2), dk, device="cuda", dtype=torch.float32)
         v_descale = torch.full((1, 2), dv, device="cuda", dtype=torch.float32)
@@ -642,9 +632,7 @@ def test_fuzz_fa4_fp8_sm110():
         qf = (q.float() * dq).transpose(1, 2)
         kf = (k.float() * dk).transpose(1, 2).repeat_interleave(4, dim=1)
         vf = (v.float() * dv).transpose(1, 2).repeat_interleave(4, dim=1)
-        ref = F.scaled_dot_product_attention(qf, kf, vf, is_causal=True).transpose(
-            1, 2
-        )
+        ref = F.scaled_dot_product_attention(qf, kf, vf, is_causal=True).transpose(1, 2)
         _assert_numerics(
             out,
             ref,
