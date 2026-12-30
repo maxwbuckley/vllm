@@ -7,6 +7,8 @@ from torch.nn import Module
 from vllm._custom_ops import scaled_fp4_quant
 from vllm.logger import init_logger
 from vllm.model_executor.kernels.linear import init_nvfp4_linear_kernel
+from vllm.model_executor.kernels.linear.nvfp4.base import NvFp4LinearLayerConfig
+from vllm.model_executor.kernels.linear.nvfp4.cutlass import CutlassNvFp4LinearKernel
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 from vllm.model_executor.layers.fused_moe.config import (
     FusedMoEConfig,
@@ -39,6 +41,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     QuantKey,
     amax_for_moe_weight_quant,
     amax_for_tp_weight_quant,
+    kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
     weight_amax,
@@ -106,16 +109,36 @@ def _pack_nvfp4(
 
 
 class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
-    """Online weight-only NVFP4 (W4A16) linear method.
+    """Online NVFP4 linear method (W4A16 default, optional W4A4 CUTLASS).
 
     Quantizes fp16/bf16 weights to NVFP4 during loading, with one global scale
-    per weight shared across TP ranks, and runs them on the platform's W4A16
-    kernel.
-    Activations stay in the model dtype.
+    per weight shared across TP ranks. By default (`activation=None`), runs on
+    the platform's W4A16 kernel (Marlin). When `activation=kNvfp4Dynamic`
+    (`nvfp4_w4a4`) is requested on a GPU with compiled CUTLASS FP4 kernels,
+    quantizes activations dynamically to block-16 FP4 and executes on native
+    CUTLASS FP4 tensor cores.
     """
 
     activation_quant_key: QuantKey | None = None
+    accepts_activation_override = True
     supports_lm_head = True
+
+    def __init__(self, activation_quant_key: QuantKey | None = None) -> None:
+        super().__init__()
+        if activation_quant_key not in (None, kNvfp4Dynamic):
+            raise NotImplementedError(
+                f"online NVFP4 linear supports activation=None or "
+                f"nvfp4_dynamic, got {activation_quant_key}"
+            )
+        if activation_quant_key == kNvfp4Dynamic and not (
+            _is_cuda_sm110() and cutlass_fp4_supported()
+        ):
+            raise ValueError(
+                "online nvfp4_w4a4 is currently supported only on NVIDIA "
+                "Jetson AGX Thor (CUDA SM110) with compiled CUTLASS FP4 "
+                "kernels."
+            )
+        self.activation_quant_key = activation_quant_key
 
     def create_weights(
         self,
@@ -144,9 +167,17 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
             **extra_weight_attrs,
         )
 
-        self.kernel = init_nvfp4_linear_kernel(
-            activation_quant_key=None, act_dtype=params_dtype
-        )
+        if self.activation_quant_key == kNvfp4Dynamic:
+            self.kernel = CutlassNvFp4LinearKernel(
+                NvFp4LinearLayerConfig(
+                    act_dtype=params_dtype,
+                    activation_quant_key=kNvfp4Dynamic,
+                )
+            )
+        else:
+            self.kernel = init_nvfp4_linear_kernel(
+                activation_quant_key=None, act_dtype=params_dtype
+            )
 
     def process_weights_after_loading(self, layer: Module) -> None:
         if getattr(layer, "_already_called_process_weights_after_loading", False):
@@ -163,6 +194,25 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         replace_parameter(layer, "weight_global_scale", global_scale)
 
         self.kernel.process_weights_after_loading(layer)
+        if self.activation_quant_key == kNvfp4Dynamic:
+            # Neutral per-tensor activation scale (1.0): every 16-element
+            # activation block carries its own dynamic FP8-E4M3 block scale.
+            layer.register_parameter(
+                "input_global_scale_inv",
+                torch.nn.Parameter(
+                    torch.ones(1, dtype=torch.float32, device=packed.device),
+                    requires_grad=False,
+                ),
+            )
+            layer.register_parameter(
+                "alpha",
+                torch.nn.Parameter(
+                    global_scale.reshape(1).to(
+                        dtype=torch.float32, device=packed.device
+                    ),
+                    requires_grad=False,
+                ),
+            )
         self.release_requantization_source_weights(layer)
 
         layer._already_called_process_weights_after_loading = True
@@ -173,6 +223,12 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
         x: torch.Tensor,
         bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if (
+            self.activation_quant_key == kNvfp4Dynamic
+            and isinstance(x, torch.Tensor)
+            and not x.is_contiguous()
+        ):
+            x = x.contiguous()
         return self.kernel.apply_weights(layer, x, bias)
 
 

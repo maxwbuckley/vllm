@@ -141,7 +141,9 @@ _METHOD_SPECIFIC_OPTIONS = (
     "dspark_draft_topk",
     "use_confidence_head",
     "draft_early_exit",
+    "draft_early_exit_threshold",
     "draft_lm_head_quantization",
+    "draft_lm_head_vocab_size",
     "target_lm_head_quantization",
     "index_share_for_mtp_iteration",
     "xpress_topc",
@@ -554,6 +556,14 @@ class SpeculativeConfig:
     `int8_per_channel_static`;
     `quantization_config.draft_lm_head` sets it. The target verifies with its
     own head, so only the acceptance length can change."""
+
+    draft_lm_head_vocab_size: int | None = None
+    """Optional trimmed vocabulary size (positive multiple of 64) for a shared
+    draft lm_head when `draft_sample_method='greedy'` and TP=1. Keeps the
+    lowest-index (highest-frequency BPE) base token IDs plus all tokenizer
+    special token IDs, and remaps sampled draft IDs back to target token IDs
+    before verification. Lossless: the target still verifies over the full
+    vocabulary."""
     target_lm_head_quantization: Literal["fp8"] | None = None
     """Compute the target's logits on the quantized lm_head copy that
     `draft_lm_head_quantization`, which must be "fp8", gives the drafter,
@@ -668,10 +678,20 @@ class SpeculativeConfig:
     draft_early_exit: bool | None = None
     """Whether an autoregressive drafter (EAGLE, MTP) stops drafting early within
     a step once the next draft position is expected to add fewer accepted tokens
-    than it costs, both priced by adaptive verification's cost model. The draft
-    steps run in a CUDA graph WHILE node, so stopping needs no host
-    synchronization. Requires enable_adaptive_verification and FULL CUDA graphs
-    for draft decodes."""
+    than it costs, priced either by adaptive verification's cost model or by
+    `draft_early_exit_threshold`. The draft steps run in a CUDA graph WHILE node,
+    so stopping needs no host synchronization. Requires FULL CUDA graphs for
+    draft decodes and either `enable_adaptive_verification` or
+    `draft_early_exit_threshold`."""
+
+    draft_early_exit_threshold: float | None = None
+    """Optional fixed mean per-request survival-probability stopping threshold
+    in (0, 1) for `draft_early_exit` without `enable_adaptive_verification`
+    (CUDA SM110 / Jetson AGX Thor only). When set, the drafter stops extending
+    the draft sequence on the GPU as soon as the batch-mean predicted
+    acceptance probability for the next position falls below this threshold.
+    Requires `draft_early_exit=True` and cannot be combined with
+    `enable_adaptive_verification=True`."""
 
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
@@ -812,6 +832,8 @@ class SpeculativeConfig:
             "synthetic_acceptance_length",
             "enable_adaptive_verification",
             "draft_early_exit",
+            "draft_early_exit_threshold",
+            "draft_lm_head_vocab_size",
             "draft_sample_method",
             "draft_temperature_scale",
             "dspark_draft_topk",
@@ -1636,22 +1658,98 @@ class SpeculativeConfig:
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
 
+        self._validate_draft_options(config_cls)
+        return self
+
+    def _validate_draft_options(self, config_cls: type[SpeculatorConfig]) -> None:
+        if self.draft_lm_head_vocab_size is not None:
+            from vllm.platforms import current_platform
+
+            if not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability(110)
+            ):
+                raise ValueError(
+                    "draft_lm_head_vocab_size is currently supported only on "
+                    "NVIDIA Jetson AGX Thor (CUDA SM110)."
+                )
+            if (
+                self.draft_lm_head_vocab_size <= 0
+                or self.draft_lm_head_vocab_size % 64 != 0
+            ):
+                raise ValueError(
+                    "draft_lm_head_vocab_size must be a positive multiple of "
+                    f"64, got {self.draft_lm_head_vocab_size}."
+                )
+            if self.draft_sample_method != "greedy":
+                raise ValueError(
+                    "draft_lm_head_vocab_size requires draft_sample_method='greedy'."
+                )
+            if self.use_local_argmax_reduction:
+                raise ValueError(
+                    "draft_lm_head_vocab_size is not compatible with "
+                    "use_local_argmax_reduction=True."
+                )
+            if self.target_lm_head_quantization is not None:
+                raise ValueError(
+                    "draft_lm_head_vocab_size is not compatible with "
+                    "target_lm_head_quantization."
+                )
+            parallel_config = self.target_parallel_config
+            if (
+                parallel_config is not None and parallel_config.tensor_parallel_size > 1
+            ) or (self.draft_tensor_parallel_size or 1) > 1:
+                raise ValueError(
+                    "draft_lm_head_vocab_size currently requires "
+                    "tensor_parallel_size == 1."
+                )
+
+        if self.draft_early_exit_threshold is not None:
+            from vllm.platforms import current_platform
+
+            if not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability(110)
+            ):
+                raise ValueError(
+                    "draft_early_exit_threshold is currently supported only "
+                    "on NVIDIA Jetson AGX Thor (CUDA SM110)."
+                )
+            if not self.draft_early_exit:
+                raise ValueError(
+                    "draft_early_exit_threshold requires draft_early_exit=True."
+                )
+            if self.enable_adaptive_verification:
+                raise ValueError(
+                    "draft_early_exit_threshold cannot be combined with "
+                    "enable_adaptive_verification=True."
+                )
+            if not (0.0 < self.draft_early_exit_threshold < 1.0):
+                raise ValueError(
+                    "draft_early_exit_threshold must be strictly between 0 "
+                    f"and 1, got {self.draft_early_exit_threshold}."
+                )
+
         if (
             config_cls.adaptive_verification_uses_draft_logits
-            and self.enable_adaptive_verification
+            and (self.enable_adaptive_verification or self.draft_early_exit)
             and self.use_local_argmax_reduction
         ):
             raise ValueError(
-                "Adaptive verification estimates per-position acceptance from "
-                "the draft logits, which use_local_argmax_reduction never "
-                "materializes. Disable one of them."
+                "Adaptive verification and draft_early_exit estimate "
+                "per-position acceptance from the draft logits, which "
+                "use_local_argmax_reduction never materializes. Disable one "
+                "of them."
             )
 
         if self.draft_early_exit:
-            if not self.enable_adaptive_verification:
+            if (
+                not self.enable_adaptive_verification
+                and self.draft_early_exit_threshold is None
+            ):
                 raise ValueError(
-                    "draft_early_exit needs enable_adaptive_verification, whose "
-                    "cost model and acceptance estimates decide when to stop."
+                    "draft_early_exit needs either enable_adaptive_verification "
+                    "or draft_early_exit_threshold to decide when to stop."
                 )
             if (self.num_speculative_tokens or 0) < 2:
                 raise ValueError("draft_early_exit needs num_speculative_tokens >= 2.")
@@ -1670,14 +1768,19 @@ class SpeculativeConfig:
                 )
             if (
                 parallel_config is not None
+                and parallel_config.pipeline_parallel_size > 1
+            ):
+                raise ValueError(
+                    "draft_early_exit is not supported with pipeline parallelism."
+                )
+            if (
+                parallel_config is not None
                 and parallel_config.prefill_context_parallel_size > 1
             ):
                 raise ValueError(
                     "draft_early_exit is not supported with prefill context "
                     "parallelism."
                 )
-
-        return self
 
     @property
     def speculator_config(self) -> SpeculatorConfig:

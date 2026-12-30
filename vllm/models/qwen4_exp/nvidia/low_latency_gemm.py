@@ -1041,16 +1041,58 @@ QWEN4_EXP_SM89_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = 
 
 
 # Tuned on NVIDIA Jetson AGX Thor (SM110, 20 SMs, LPDDR5X unified memory)
-# via L2-flushed (DRAM-cold) sweeps over Qwen4-35B-A3B BF16 linear shapes.
+# via L2-flushed (DRAM-cold) CUDA-graph sweeps over Qwen4-35B-A3B BF16 shapes.
 QWEN4_EXP_SM110_GEMM_PLANS: dict[tuple[int, int], dict[int, SkinnyGemmConfig]] = {
+    # mlp.shared_expert_gate: bypasses cuBLAS dot_kernel + reduce_1Block_kernel.
+    (1, 2048): {
+        1: SkinnyGemmConfig(1, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        2: SkinnyGemmConfig(2, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        3: SkinnyGemmConfig(3, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        4: SkinnyGemmConfig(4, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        5: SkinnyGemmConfig(5, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        6: SkinnyGemmConfig(6, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        7: SkinnyGemmConfig(7, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        8: SkinnyGemmConfig(8, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        9: SkinnyGemmConfig(9, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        10: SkinnyGemmConfig(10, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        11: SkinnyGemmConfig(11, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+        12: SkinnyGemmConfig(12, 128, 1, k_unroll=4, vector_width=4, static_k=2048),
+    },
     (32, 2048): {
         1: SkinnyGemmConfig(1, 128, 2, k_unroll=2, vector_width=4),
     },
+    # linear_attn.in_proj_ba: CuTeDSL skinny GEMM beats cuBLAS 2.0-2.4x for M=1..10.
     (64, 2048): {
         1: SkinnyGemmConfig(1, 64, 2, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=4, vector_width=4),
+        3: SkinnyGemmConfig(3, 128, 2, k_unroll=4, vector_width=4),
+        4: SkinnyGemmConfig(4, 128, 2, k_unroll=4, vector_width=4),
+        5: SkinnyGemmConfig(5, 128, 2, k_unroll=4, vector_width=4),
+        6: SkinnyGemmConfig(6, 256, 2, k_unroll=4, vector_width=4),
+        7: SkinnyGemmConfig(7, 256, 2, k_unroll=4, vector_width=4),
+        8: SkinnyGemmConfig(8, 128, 2, k_unroll=2, vector_width=4),
+        9: SkinnyGemmConfig(9, 128, 2, k_unroll=2, vector_width=4),
+        10: SkinnyGemmConfig(10, 128, 2, k_unroll=2, vector_width=4),
     },
+    # mlp.gate (256x2048): CuTeDSL beats cuBLAS + splitKreduce across M=1..8
+    # (e.g. -0.59 ms/step at M=5, -0.25 ms/step at M=6 across 40 layers).
     (256, 2048): {
         1: SkinnyGemmConfig(1, 32, 2, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 128, 2, k_unroll=2, vector_width=4),
+        3: SkinnyGemmConfig(3, 128, 2, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 64, 2, k_unroll=4, vector_width=4),
+        5: SkinnyGemmConfig(5, 64, 4, k_unroll=2, vector_width=4),
+        6: SkinnyGemmConfig(6, 256, 1, k_unroll=2, vector_width=4),
+        7: SkinnyGemmConfig(7, 64, 1, k_unroll=2, vector_width=4),
+        8: SkinnyGemmConfig(8, 64, 1, k_unroll=2, vector_width=4),
+    },
+    # hyper_connection_mixer.down.
+    (256, 8192): {
+        1: SkinnyGemmConfig(1, 256, 1, k_unroll=2, vector_width=4),
+        2: SkinnyGemmConfig(2, 256, 1, k_unroll=2, vector_width=4),
+        4: SkinnyGemmConfig(4, 256, 1, k_unroll=2, vector_width=4),
+        6: SkinnyGemmConfig(6, 256, 1, k_unroll=2, vector_width=4),
+        8: SkinnyGemmConfig(8, 256, 1, k_unroll=2, vector_width=4),
     },
     (1024, 2048): {
         1: SkinnyGemmConfig(1, 32, 1, k_unroll=2, vector_width=4),

@@ -453,7 +453,7 @@ class OnlineQuantizationConfig(QuantizationConfig):
                 f"{prefix}: {quant_method_cls.__name__} does not support the "
                 "lm_head (not validated on its padded, sharded vocab), use "
                 "`fp8_per_channel` (or `fp8_per_channel_static` "
-                "with `activation: null`), `nvfp4_weight_only`, "
+                "with `activation: null`), `nvfp4_weight_only`, `nvfp4_w4a4`, "
                 "`int4_per_group_32_asym`, `int8_per_channel_static` or "
                 "`int8_per_group_32`."
             )

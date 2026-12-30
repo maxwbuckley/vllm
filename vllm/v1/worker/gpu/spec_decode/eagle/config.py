@@ -23,7 +23,9 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     speculator_class = "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator"
     supported_options = DraftModelSpeculatorConfig.supported_options | {
         "draft_early_exit",
+        "draft_early_exit_threshold",
         "draft_lm_head_quantization",
+        "draft_lm_head_vocab_size",
     }
     uses_target_hidden_states = True
     one_token_draft_decodes = True
@@ -52,6 +54,11 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
 
 class Eagle3SpeculatorConfig(EagleSpeculatorConfig):
     base_method = "eagle3"
+    # EAGLE-3 manages its own draft-to-target vocabulary mapping in
+    # compute_logits(); exclude shared-head vocabulary trimming.
+    supported_options = EagleSpeculatorConfig.supported_options - {
+        "draft_lm_head_vocab_size",
+    }
 
     @classmethod
     def matches(cls, spec: SpeculativeConfig) -> bool:

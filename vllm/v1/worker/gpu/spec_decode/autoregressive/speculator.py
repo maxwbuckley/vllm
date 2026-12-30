@@ -40,8 +40,21 @@ class AutoRegressiveSpeculator(DraftModelSpeculator):
         # CUDA graph WHILE node, which stops once one more draft position is
         # expected to add fewer accepted tokens than it costs.
         if self.speculative_config.draft_early_exit:
+            use_fixed_threshold = (
+                not self.enable_adaptive_verification
+                and self.speculative_config.draft_early_exit_threshold is not None
+            )
+            default_threshold = (
+                self.speculative_config.draft_early_exit_threshold
+                if use_fixed_threshold
+                else 0.0
+            )
             self.early_exit = DraftEarlyExit(
-                self.max_num_reqs, self.num_speculative_steps, device
+                self.max_num_reqs,
+                self.num_speculative_steps,
+                device,
+                default_threshold=default_threshold,
+                normalize_mean=use_fixed_threshold,
             )
 
     def init_cudagraph_manager(self, cudagraph_mode: CUDAGraphMode) -> None:

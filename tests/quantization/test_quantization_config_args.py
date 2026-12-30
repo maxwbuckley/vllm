@@ -140,7 +140,12 @@ def test_args_accepts_dict_form(activation, expected):
 
 
 def test_online_shorthands_do_not_set_activation_defaults():
-    for args in _ONLINE_SHORTHANDS.values():
+    # `nvfp4_w4a4` explicitly specifies W4A4 dynamic FP4 activations to
+    # distinguish it from weight-only `nvfp4_weight_only`.
+    explicit_activation_shorthands = {"nvfp4_w4a4"}
+    for name, args in _ONLINE_SHORTHANDS.items():
+        if name in explicit_activation_shorthands:
+            continue
         for spec in (args.linear, args.moe):
             if spec is not None:
                 assert "activation" not in spec.fields_set

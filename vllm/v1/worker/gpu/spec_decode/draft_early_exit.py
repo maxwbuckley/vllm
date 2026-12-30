@@ -35,14 +35,21 @@ class DraftEarlyExit:
     """The state of draft early exit and its operations, grouped by caller."""
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
+        default_threshold: float = 0.0,
+        normalize_mean: bool = False,
     ):
         self.max_num_reqs = max_num_reqs
+        self.normalize_mean = normalize_mean
         # The stopping threshold and the draft budget (see _draft_early_exit_kernel).
-        # Until adaptive verification first sets them, a zero threshold drafts
-        # every position.
+        # With adaptive verification, set_stop_params updates both every step;
+        # otherwise default_threshold acts as a fixed batch-mean survival
+        # threshold over the full draft budget.
         self.stop_params = torch.tensor(
-            [0.0, max_num_reqs * num_speculative_steps],
+            [default_threshold, max_num_reqs * num_speculative_steps],
             dtype=torch.float32,
             device=device,
         )
@@ -196,6 +203,7 @@ class DraftEarlyExit:
             num_reqs,
             num_speculative_steps,
             ADVANCE=advance,
+            NORMALIZE_MEAN=self.normalize_mean,
             BLOCK_R=block_r,
             BLOCK_K=block_k,
             num_warps=8 if block_r * block_k >= 4096 else 4,
@@ -268,6 +276,7 @@ def _draft_early_exit_kernel(
     ADVANCE: tl.constexpr,
     BLOCK_R: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    NORMALIZE_MEAN: tl.constexpr = False,
 ):
     """Whether to draft position j, with positions 0..j-1 drafted (j is the
     current draft step).
@@ -322,5 +331,8 @@ def _draft_early_exit_kernel(
         edge = tl.cast(lo, tl.float32, bitcast=True)
     over_edge = tl.maximum(predicted - edge, 0.0, propagate_nan=tl.PropagateNan.ALL)
     gain = tl.sum(tl.where(is_real, over_edge, 0.0))
+    if NORMALIZE_MEAN:
+        num_real = tl.maximum(tl.sum(is_real.to(tl.float32)), 1.0)
+        gain = gain / num_real
     keep = (step < num_speculative_steps) & (budget > 0) & ~(gain < threshold)
     tl.store(continue_ptr, keep)

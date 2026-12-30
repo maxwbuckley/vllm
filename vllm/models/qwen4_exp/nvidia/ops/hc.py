@@ -209,15 +209,16 @@ SM100_DOWN_MIN_M: dict[tuple[int, int], int] = {
     (2048, 256): 20,
 }
 
-# On Jetson AGX Thor (SM110, 20 SMs), isolated and DRAM-cold sweeps show:
-#   M <= 2:       CuTe DSL hc_down_silu wins (21.4 us vs 43.2 us cuBLAS)
-#   3 <= M < 512: unfused cuBLAS + hc_silu wins (42-65 us vs 99-106 us tcgen05)
-#   M >= 512:     tcgen05 hc_down_silu_sm100 wins (138-285 us vs 146-322 us)
+# On Jetson AGX Thor (SM110, 20 SMs), DRAM-cold CUDA-graph sweeps show:
+#   M <= 16:       CuTe DSL hc_down_silu beats cuBLAS+SiLU (e.g. 31.9 vs 35.7 us
+#                  at M=6, 28.1 vs 36.3 us at M=8; eliminates splitKreduce + _hc_silu)
+#   17 <= M < 512: unfused cuBLAS + hc_silu wins
+#   M >= 512:      tcgen05 hc_down_silu_sm100 wins (138-285 us vs 146-322 us)
 SM110_DOWN_MIN_M: dict[tuple[int, int], int] = {
     (2560, 320): 512,
     (2048, 256): 512,
 }
-SM110_CUTEDSL_DOWN_MAX_M: int = 2
+SM110_CUTEDSL_DOWN_MAX_M: int = 16
 
 
 def is_cuda_sm110() -> bool:

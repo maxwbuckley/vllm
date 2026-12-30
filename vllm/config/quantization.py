@@ -37,6 +37,7 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import (
     kMxfp4Static,
     kMxfp8Dynamic,
     kMxfp8Static,
+    kNvfp4Dynamic,
     kNvfp4DynamicToken,
     kNvfp4Static,
 )
@@ -51,6 +52,7 @@ QUANT_KEY_NAMES: dict[str, QuantKey] = {
     "fp8_per_block_dynamic": kFp8Dynamic128Sym,
     "mxfp8": kMxfp8Dynamic,
     "mxfp4": kMxfp4Dynamic,
+    "nvfp4_dynamic": kNvfp4Dynamic,
     "nvfp4_per_token": kNvfp4DynamicToken,
     "int8_per_channel_static": kInt8StaticChannelSym,
     "lut_b": kLutBStatic,
@@ -338,6 +340,11 @@ _ONLINE_SHORTHANDS: dict[str, QuantizationConfigArgs] = {
     # stays unquantized (no `moe` field).
     "nvfp4_weight_only": QuantizationConfigArgs(
         linear=QuantSpec(weight=kNvfp4Static),
+    ),
+    # Dynamic W4A4 NVFP4 linear using native CUTLASS FP4 tensor cores (SM100+/
+    # SM110/SM120); MoE stays unquantized (no `moe` field).
+    "nvfp4_w4a4": QuantizationConfigArgs(
+        linear=QuantSpec(weight=kNvfp4Static, activation=kNvfp4Dynamic),
     ),
     # LUT-B routed experts with MXFP8 activations; native on Rubin (SM107),
     # emulated elsewhere. Dense layers stay unquantized.

@@ -1,19 +1,26 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+from pathlib import Path
+
 import torch
 import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.config.quantization import QuantSpec
+from vllm.logger import init_logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
+    build_draft_vocab_indices,
     quantized_lm_head_copy,
 )
 from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer, resolve_lm_head
 from vllm.utils.mem_utils import device_memory_info
+
+logger = init_logger(__name__)
 
 
 def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
@@ -44,21 +51,74 @@ def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
     return torch.equal(w, target_w)
 
 
+def _load_special_token_ids(model_config) -> list[int]:
+    """Read tokenizer special/added token IDs without loading full tokenizer."""
+    ids: set[int] = set()
+    hf_cfg = getattr(model_config, "hf_config", None)
+    for attr in ("eos_token_id", "bos_token_id", "pad_token_id"):
+        val = getattr(hf_cfg, attr, None)
+        if isinstance(val, int):
+            ids.add(val)
+        elif isinstance(val, (list, tuple)):
+            ids.update(int(x) for x in val if isinstance(x, int))
+    model_path = getattr(model_config, "tokenizer", None) or getattr(
+        model_config, "model", None
+    )
+    if model_path:
+        tc_path: Path | None = Path(model_path) / "tokenizer_config.json"
+        if not tc_path.is_file():
+            tc_path = None
+            try:
+                from transformers.utils.hub import cached_file
+
+                resolved = cached_file(
+                    str(model_path),
+                    "tokenizer_config.json",
+                    revision=getattr(model_config, "tokenizer_revision", None)
+                    or getattr(model_config, "revision", None),
+                    local_files_only=True,
+                )
+                if resolved is not None:
+                    tc_path = Path(resolved)
+            except Exception as exc:
+                logger.warning(
+                    "Could not resolve cached tokenizer_config.json for %s: %s",
+                    model_path,
+                    exc,
+                )
+        if tc_path is not None and tc_path.is_file():
+            try:
+                data = json.loads(tc_path.read_text(encoding="utf-8"))
+                for k in data.get("added_tokens_decoder", {}):
+                    ids.add(int(k))
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse added_tokens_decoder from %s: %s",
+                    tc_path,
+                    exc,
+                )
+    return sorted(ids)
+
+
 def share_target_lm_head(
     draft_model: nn.Module,
     target_lm_head: nn.Module | None,
     quantization: QuantSpec | None,
     can_share: bool = True,
+    vocab_indices: torch.Tensor | None = None,
 ) -> nn.Module | None:
-    """Install the target lm_head, or its quantized copy, on a drafter that
-    shares it. Returns the installed head, or None if the drafter keeps its own.
+    """Install the target lm_head, or its quantized/trimmed copy, on a drafter
+    that shares it. Returns the installed head, or None if the drafter keeps
+    its own.
     """
     if quantization is not None:
         for module in draft_model.modules():
             if isinstance(module, LogitsProcessor):
                 module.allow_quantized_head = True
-    if quantization is not None and getattr(
-        draft_model, "quantizes_own_lm_head", False
+    if (
+        quantization is not None
+        and vocab_indices is None
+        and getattr(draft_model, "quantizes_own_lm_head", False)
     ):
         # The drafter built its own lm_head with this quantization.
         return None
@@ -68,18 +128,30 @@ def share_target_lm_head(
         and target_lm_head is not None
         and _should_share(draft_model, "has_own_lm_head", draft_lm_head, target_lm_head)
     ):
-        if quantization is not None:
+        if quantization is not None or vocab_indices is not None:
             raise ValueError(
-                "draft_lm_head_quantization needs a drafter that shares the "
-                "target lm_head."
+                "draft_lm_head_quantization and draft_lm_head_vocab_size need "
+                "a drafter that shares the target lm_head."
             )
         return None
     head = target_lm_head
-    if quantization is not None:
-        head = quantized_lm_head_copy(target_lm_head, quantization)
+    if quantization is not None or vocab_indices is not None:
+        head = quantized_lm_head_copy(
+            target_lm_head, quantization, vocab_indices=vocab_indices
+        )
     if draft_lm_head is not None:
         del draft_model.lm_head
     draft_model.lm_head = head
+    if vocab_indices is not None:
+        head_device = next(head.parameters()).device
+        draft_model.draft_to_target_token_ids = vocab_indices.to(
+            device=head_device, dtype=torch.int64
+        )
+        n_sub = int(vocab_indices.numel())
+        for module in draft_model.modules():
+            if isinstance(module, LogitsProcessor):
+                module.org_vocab_size = n_sub
+                module.vocab_size = getattr(head, "num_embeddings_padded", n_sub)
     return head
 
 
@@ -144,10 +216,31 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
 
     maybe_share_target_embed(eagle_model, draft_inner, target_inner)
 
+    target_lm_head = get_target_lm_head(target_model, target_language_model)
+    vocab_indices: torch.Tensor | None = None
+    draft_vocab_size = speculative_config.draft_lm_head_vocab_size
+    if draft_vocab_size is not None and target_lm_head is not None:
+        org_vocab_size = getattr(target_lm_head, "org_vocab_size", 0)
+        if draft_vocab_size >= org_vocab_size:
+            raise ValueError(
+                f"draft_lm_head_vocab_size ({draft_vocab_size}) must be "
+                f"strictly smaller than target lm_head vocab size "
+                f"({org_vocab_size})."
+            )
+        special_ids = _load_special_token_ids(
+            speculative_config.target_model_config or vllm_config.model_config
+        )
+        vocab_indices = build_draft_vocab_indices(
+            org_vocab_size,
+            draft_vocab_size,
+            special_token_ids=special_ids,
+        )
+
     draft_head = share_target_lm_head(
         eagle_model,
-        get_target_lm_head(target_model, target_language_model),
+        target_lm_head,
         speculative_config.draft_lm_head_quantization,
+        vocab_indices=vocab_indices,
     )
     if draft_head is not None:
         # MTP layers route logits through layer.shared_head.head, not

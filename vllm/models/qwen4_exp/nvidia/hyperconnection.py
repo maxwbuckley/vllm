@@ -29,7 +29,9 @@ import vllm.envs as envs
 from vllm.model_executor.layers.linear import (
     MergedColumnParallelLinear,
     ReplicatedLinear,
+    UnquantizedLinearMethod,
 )
+from vllm.model_executor.layers.quantization import QuantizationConfig
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.platforms import current_platform
 
@@ -60,10 +62,70 @@ from .ops.hc import (
     is_cuda_sm110,
 )
 
-
 # ---------------------------------------------------------------------------
 # Gated-residual variant
 # ---------------------------------------------------------------------------
+_HC_EXPLICIT_TOKENS = ("hyper_connection", "input_mix_weight")
+
+
+def _pattern_explicitly_requires_hc(pat: str) -> bool:
+    """Return True iff `pat` is an exact or fnmatch glob (never a `re:` regex)
+    containing a literal `hyper_connection` or `input_mix_weight` token outside
+    any `[...]` character class."""
+    import re
+
+    if pat.startswith("re:"):
+        return False
+    # Strip fnmatch bracket expressions (`[seq]`, `[!seq]`, `[]seq]`, `[!]seq]`)
+    # so character classes like `*[hyper_connection]*` cannot spoof literals.
+    literal_skeleton = re.sub(r"\[!?\]?[^\]]*\]", "\0", pat)
+    if "[" in literal_skeleton:
+        return False
+    return any(tok in literal_skeleton for tok in _HC_EXPLICIT_TOKENS)
+
+
+def _hc_explicit_target_quant_config(
+    quant_config: QuantizationConfig | None,
+    layer_prefix: str,
+) -> QuantizationConfig | None:
+    """On CUDA SM110 (Jetson AGX Thor), opt an individual HyperConnection
+    projection into quantization only when `quantization_config.targets`
+    matches `layer_prefix` (and all of its fused shards) via explicit
+    non-regex (`fnmatch`/exact) patterns naming `hyper_connection` or
+    `input_mix_weight`. Non-Thor GPUs, ROCm, `re:` regex targets, broad globs
+    (e.g. `*attn*`), and checkpoint-level schemes keep the projection in
+    BF16."""
+    if quant_config is None or not is_cuda_sm110():
+        return None
+    online_cfg = getattr(quant_config, "online_quantization_config", None)
+    if online_cfg is None and hasattr(quant_config, "args"):
+        online_cfg = quant_config
+    args = getattr(online_cfg, "args", None)
+    targets = getattr(args, "targets", None)
+    if not targets:
+        return None
+    from vllm.model_executor.layers.quantization.utils.config_utils import (
+        find_matching_patterns,
+    )
+
+    fused_mapping = (
+        getattr(quant_config, "packed_modules_mapping", None)
+        or getattr(online_cfg, "packed_modules_mapping", None)
+        or {}
+    )
+    per_shard_matches = find_matching_patterns(
+        layer_prefix, targets, fused_mapping, use_fnmatch=True
+    )
+    if not per_shard_matches or any(len(m) == 0 for m in per_shard_matches):
+        return None
+    if all(
+        all(_pattern_explicitly_requires_hc(pat) for pat in shard)
+        for shard in per_shard_matches
+    ):
+        return quant_config
+    return None
+
+
 class GatedResidual(nn.Module):
     """Gated HyperConnection with learnable low-rank mixing and injection.
 
@@ -85,6 +147,7 @@ class GatedResidual(nn.Module):
         config: HyperConnectionConfig,
         use_combine: bool = True,
         prefix: str = "",
+        quant_config: QuantizationConfig | None = None,
     ) -> None:
         super().__init__()
         self.config = config
@@ -111,29 +174,39 @@ class GatedResidual(nn.Module):
         # good alignment and performant implementation chosen by CuBLAS heuristics.
         self.pad_size = (-(self.hc_lowrank + self.hc_count)) % 16 if use_combine else 0
         if use_combine:
+            down_prefix = maybe_prefix(prefix, "input_mix_weight_down_block_inject")
             self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
                 self.hyper_hidden_size,
                 [self.hc_lowrank, self.hc_count],
                 padding_size=self.pad_size,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                quant_config=_hc_explicit_target_quant_config(
+                    quant_config, down_prefix
+                ),
+                prefix=down_prefix,
                 return_bias=False,
                 disable_tp=True,
             )
+            down_unquantized = isinstance(
+                self.input_mix_weight_down_block_inject.quant_method,
+                UnquantizedLinearMethod,
+            )
             weight = self.input_mix_weight_down_block_inject.weight
             self._use_hc_down_silu = (
-                weight.shape[1] % 8 == 0
+                down_unquantized
+                and weight.shape[1] % 8 == 0
                 and weight.dtype == torch.bfloat16
                 and current_platform.has_device_capability(90)
             )
             self._use_hc_down_silu_sm100 = (
-                not envs.VLLM_BATCH_INVARIANT
+                down_unquantized
+                and not envs.VLLM_BATCH_INVARIANT
                 and hc_down_silu_sm100_supported(weight, self.hc_lowrank, self.hc_count)
             )
             self._use_hc_down_silu_triton = (
-                not envs.VLLM_BATCH_INVARIANT
+                down_unquantized
+                and not envs.VLLM_BATCH_INVARIANT
                 and current_platform.is_device_capability_family(80)
                 and weight.shape[1] % 1024 == 0  # BLOCK_K 128 x split-K 8
             )
@@ -142,35 +215,50 @@ class GatedResidual(nn.Module):
             # at most M above them on the datacenter GPUs.
             self._hc_down_triton_max_m = 32 if weight.shape[1] > 8192 else 64
         else:
+            self._use_hc_down_silu = False
             self._use_hc_down_silu_sm100 = False
+            self._use_hc_down_silu_triton = False
+            down_prefix = maybe_prefix(prefix, "input_mix_weight_down")
             self.input_mix_weight_down = ReplicatedLinear(
                 self.hyper_hidden_size,
                 self.hc_lowrank,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=None,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                quant_config=_hc_explicit_target_quant_config(
+                    quant_config, down_prefix
+                ),
+                prefix=down_prefix,
                 return_bias=False,
             )
+        up_prefix = maybe_prefix(prefix, "input_mix_weight_up")
         self.input_mix_weight_up = ReplicatedLinear(
             self.hc_lowrank,
             self.hyper_hidden_size,
             bias=False,
             params_dtype=config.params_dtype,
-            quant_config=None,
-            prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+            quant_config=_hc_explicit_target_quant_config(quant_config, up_prefix),
+            prefix=up_prefix,
             return_bias=False,
+        )
+        up_unquantized = isinstance(
+            self.input_mix_weight_up.quant_method, UnquantizedLinearMethod
         )
         w_up = self.input_mix_weight_up.weight
         batch_invariant = envs.VLLM_BATCH_INVARIANT
-        self._use_hc_up_gate_mix_small_m = not batch_invariant and (
-            hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_small_m = (
+            up_unquantized
+            and not batch_invariant
+            and hc_up_gate_mix_small_m_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_tcgen05 = not batch_invariant and (
-            hc_up_gate_mix_tcgen05_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_tcgen05 = (
+            up_unquantized
+            and not batch_invariant
+            and hc_up_gate_mix_tcgen05_supported(w_up, self.hc_count)
         )
-        self._use_hc_up_gate_mix_triton = not batch_invariant and (
-            hc_up_gate_mix_triton_supported(w_up, self.hc_count)
+        self._use_hc_up_gate_mix_triton = (
+            up_unquantized
+            and not batch_invariant
+            and hc_up_gate_mix_triton_supported(w_up, self.hc_count)
         )
         self._is_sm110 = is_cuda_sm110()
         down_min_table = SM110_DOWN_MIN_M if self._is_sm110 else SM100_DOWN_MIN_M
