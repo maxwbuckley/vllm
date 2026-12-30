@@ -1,0 +1,159 @@
+name: Fork CI (Ruff, Codespell, Fuzzers)
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  schedule:
+    # Weekly deeper fuzzing run (Sunday 03:00 UTC)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "Seconds per Rust cargo-fuzz target"
+        required: false
+        default: "60"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  ruff:
+    name: Ruff (lint & format)
+    if: github.repository_owner != 'vllm-project'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+      - name: Ruff check
+        run: >-
+          uvx ruff==0.17.2 check
+          --output-format github
+          --exclude '**/third_party/**'
+          .
+      - name: Ruff format check
+        run: >-
+          uvx ruff==0.17.2 format
+          --check
+          --exclude '**/third_party/**'
+          --exclude '*.md'
+          .
+
+  codespell:
+    name: Codespell (changed files)
+    if: github.repository_owner != 'vllm-project'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+      - name: Run codespell
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" == "schedule" || "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            uvx codespell
+            exit 0
+          fi
+
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            BASE_REF="HEAD^1"
+          elif [[ -n "${PUSH_BEFORE:-}" && "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]] && git cat-file -e "${PUSH_BEFORE}^{commit}" 2>/dev/null; then
+            BASE_REF="$PUSH_BEFORE"
+          elif git rev-parse --verify HEAD^1 >/dev/null 2>&1; then
+            BASE_REF="HEAD^1"
+          else
+            uvx codespell
+            exit 0
+          fi
+
+          mapfile -d '' CHANGED_FILES < <(git diff -z --name-only --diff-filter=ACMR "$BASE_REF" HEAD)
+          if (( ${#CHANGED_FILES[@]} == 0 )); then
+            echo "No added or modified files to spell-check."
+            exit 0
+          fi
+
+          printf 'Checking %d changed file(s) with codespell\n' "${#CHANGED_FILES[@]}"
+          uvx codespell "${CHANGED_FILES[@]}"
+
+  fuzz-python:
+    name: Fuzz Python (Hypothesis)
+    if: github.repository_owner != 'vllm-project'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          python-version: "3.12"
+      - name: Run Hypothesis fuzz suite
+        env:
+          HYPOTHESIS_PROFILE: ${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && 'deep' || 'ci' }}
+        run: >-
+          uv run --no-project --python 3.12
+          --with pytest --with hypothesis --with jinja2
+          -- pytest -v --noconftest --hypothesis-show-statistics
+          tests/fuzz/
+          tests/quantization/test_marlin_generate_kernels.py
+
+  fuzz-rust:
+    name: Fuzz Rust (cargo-fuzz / libFuzzer)
+    if: github.repository_owner != 'vllm-project'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install Rust nightly toolchain
+        run: |
+          rustup toolchain install nightly --profile minimal
+          rustup component add llvm-tools-preview --toolchain nightly
+      - name: Cache Cargo registry, cargo-fuzz, and fuzz build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/bin/cargo-fuzz
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            rust/fuzz/target
+          key: rust-fuzz-${{ runner.os }}-${{ hashFiles('rust/fuzz/Cargo.toml', 'rust/Cargo.toml', 'rust/Cargo.lock') }}
+          restore-keys: |
+            rust-fuzz-${{ runner.os }}-
+      - name: Install cargo-fuzz
+        run: |
+          if ! command -v cargo-fuzz >/dev/null 2>&1; then
+            (cd /tmp && cargo install --locked cargo-fuzz)
+          fi
+      - name: Run cargo-fuzz targets
+        env:
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds || (github.event_name == 'schedule' && '120') || '20' }}
+        working-directory: rust
+        run: |
+          set -euo pipefail
+          for target in fuzz_parser fuzz_tokenizer fuzz_chat_renderer; do
+            echo "::group::cargo +nightly fuzz run ${target} (${FUZZ_SECONDS}s)"
+            cargo +nightly fuzz run "${target}" -- \
+              -max_total_time="${FUZZ_SECONDS}" \
+              -rss_limit_mb=4096 \
+              -print_final_stats=1
+            echo "::endgroup::"
+          done
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: rust-fuzz-artifacts
+          path: rust/fuzz/artifacts/
+          if-no-files-found: ignore
