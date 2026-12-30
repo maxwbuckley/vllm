@@ -23,7 +23,9 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
     speculator_class = "vllm.v1.worker.gpu.spec_decode.eagle.speculator.EagleSpeculator"
     supported_options = DraftModelSpeculatorConfig.supported_options | {
         "draft_early_exit",
+        "draft_early_exit_threshold",
         "draft_lm_head_quantization",
+        "draft_lm_head_vocab_size",
     }
     uses_target_hidden_states = True
     one_token_draft_decodes = True

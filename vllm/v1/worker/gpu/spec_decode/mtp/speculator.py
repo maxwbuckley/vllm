@@ -28,6 +28,7 @@ class MTPSpeculator(TargetDependentARSpeculator):
             and spec_config.use_local_argmax_reduction is None
             and not self.use_draft_logits
             and not self.use_acceptance_estimator
+            and getattr(draft_model, "draft_to_target_token_ids", None) is None
         ):
             self.use_local_argmax_reduction = getattr(
                 draft_model, "prefer_local_argmax_reduction", False

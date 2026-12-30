@@ -5,6 +5,7 @@ linear kernel, and quantized copies of a loaded lm_head for speculative-decoding
 drafters."""
 
 from abc import abstractmethod
+from collections.abc import Iterable
 from itertools import chain
 from math import lcm
 from typing import TYPE_CHECKING, ClassVar
@@ -314,7 +315,135 @@ def _dequantize_fp8_per_channel_lm_head(
     return src, dtype
 
 
-def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> ParallelLMHead:
+def build_draft_vocab_indices(
+    org_vocab_size: int,
+    draft_vocab_size: int,
+    special_token_ids: Iterable[int] = (),
+    device: torch.device | str = "cpu",
+) -> torch.Tensor:
+    """Build a sorted `[draft_vocab_size]` table of target token IDs.
+
+    Retains every valid special token ID in `[0, org_vocab_size)` plus the
+    lowest-index (highest-frequency BPE merge order) base token IDs to fill
+    `draft_vocab_size` rows.
+    """
+    if draft_vocab_size <= 0 or draft_vocab_size > org_vocab_size:
+        raise ValueError(
+            f"draft_vocab_size ({draft_vocab_size}) must be in "
+            f"(0, {org_vocab_size}]."
+        )
+    specials = sorted(
+        {int(tid) for tid in special_token_ids if 0 <= int(tid) < org_vocab_size}
+    )
+    if len(specials) > draft_vocab_size:
+        specials = specials[:draft_vocab_size]
+    # Fixed-point count of base IDs [0, base) so that range(base) | specials
+    # has exact cardinality draft_vocab_size.
+    base = draft_vocab_size
+    while True:
+        high_specials = [tid for tid in specials if tid >= base]
+        new_base = draft_vocab_size - len(high_specials)
+        if new_base == base:
+            break
+        base = new_base
+    ids = list(range(base)) + high_specials
+    assert len(ids) == draft_vocab_size
+    return torch.tensor(ids, dtype=torch.int64, device=device)
+
+
+def _slice_nvfp4_w4a4_lm_head(
+    lm_head: ParallelLMHead,
+    quantization: QuantSpec | None,
+    vocab_indices: torch.Tensor | None,
+) -> ParallelLMHead | None:
+    """Zero-re-quantization row-slice of an SM110 online `nvfp4_w4a4`
+    `ParallelLMHead` when building a trimmed `nvfp4_w4a4` draft `lm_head`."""
+    from vllm.model_executor.layers.quantization.online.nvfp4 import (
+        Nvfp4WeightOnlyOnlineLinearMethod,
+    )
+    from vllm.model_executor.layers.quantization.utils.nvfp4_emulation_utils import (
+        convert_swizzled_to_linear,
+    )
+    from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+        swizzle_blockscale,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+        kNvfp4Static,
+    )
+    from vllm.platforms import current_platform
+
+    if not (
+        current_platform.is_cuda()
+        and current_platform.is_device_capability(110)
+        and isinstance(lm_head.quant_method, Nvfp4WeightOnlyOnlineLinearMethod)
+        and lm_head.quant_method.activation_quant_key == kNvfp4Dynamic
+        and quantization is not None
+        and quantization.weight == kNvfp4Static
+        and quantization.activation == kNvfp4Dynamic
+        and vocab_indices is not None
+        and lm_head.tp_size == 1
+        and getattr(lm_head, "bias", None) is None
+    ):
+        return None
+    if vocab_indices.ndim != 1 or vocab_indices.numel() % 64 != 0:
+        raise ValueError(
+            "vocab_indices must be 1D with length divisible by 64, "
+            f"got shape {tuple(vocab_indices.shape)}."
+        )
+    dtype = getattr(lm_head, "params_dtype", torch.bfloat16)
+    n_src = lm_head.output_size_per_partition
+    k_src = lm_head.input_size_per_partition
+    if lm_head.weight.shape != (n_src, k_src // 2):
+        return None
+    idx_dev = vocab_indices.to(device=lm_head.weight.device, dtype=torch.int64)
+    n_sub = int(idx_dev.numel())
+    packed_sub = lm_head.weight.data.index_select(0, idx_dev).contiguous()
+    linear_sf = convert_swizzled_to_linear(
+        lm_head.weight_scale.data, n_src, k_src, 16
+    )
+    sf_sub = swizzle_blockscale(linear_sf.index_select(0, idx_dev).contiguous())
+
+    qconfig = lm_head_quant_config(quantization)
+    with set_default_torch_dtype(dtype):
+        head = ParallelLMHead(
+            n_sub,
+            lm_head.embedding_dim,
+            params_dtype=dtype,
+            org_num_embeddings=n_sub,
+            padding_size=64,
+            prefix=lm_head.prefix,
+            disable_tp=True,
+            quant_config=qconfig,
+        )
+    replace_parameter(head, "weight", packed_sub)
+    replace_parameter(head, "weight_scale", sf_sub)
+    replace_parameter(
+        head, "weight_global_scale", lm_head.weight_global_scale.data.clone()
+    )
+    head.register_parameter(
+        "input_global_scale_inv",
+        Parameter(lm_head.input_global_scale_inv.data.clone(), requires_grad=False),
+    )
+    head.register_parameter(
+        "alpha",
+        Parameter(lm_head.alpha.data.clone(), requires_grad=False),
+    )
+    head._already_called_process_weights_after_loading = True
+    for param in head.parameters(recurse=False):
+        if hasattr(param, "weight_loader"):
+            del param.weight_loader
+    return head
+
+
+def _quantize_copy(
+    lm_head: ParallelLMHead,
+    quantization: QuantSpec | None,
+    vocab_indices: torch.Tensor | None = None,
+) -> ParallelLMHead:
+    sliced = _slice_nvfp4_w4a4_lm_head(lm_head, quantization, vocab_indices)
+    if sliced is not None:
+        return sliced
     dequant = _dequantize_fp8_per_channel_lm_head(lm_head)
     if dequant is not None:
         src_weight, dtype = dequant
@@ -329,21 +458,44 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
         dtype = lm_head.weight.dtype
     else:
         raise ValueError(
-            "Quantizing an lm_head copy needs an unquantized fp16/bf16 lm_head "
-            "without bias."
+            "Quantizing or trimming an lm_head copy needs an unquantized "
+            "fp16/bf16 lm_head (or SM110 FP8 per-channel lm_head) without bias."
         )
+    if vocab_indices is not None:
+        if lm_head.tp_size != 1:
+            raise ValueError(
+                "Trimmed draft lm_head requires tensor_parallel_size == 1."
+            )
+        if vocab_indices.ndim != 1 or vocab_indices.numel() % 64 != 0:
+            raise ValueError(
+                "vocab_indices must be 1D with length divisible by 64, "
+                f"got shape {tuple(vocab_indices.shape)}."
+            )
+        idx_dev = vocab_indices.to(device=src_weight.device, dtype=torch.int64)
+        src_weight = src_weight.index_select(0, idx_dev).contiguous()
+        num_embeddings = int(idx_dev.numel())
+        org_num_embeddings = num_embeddings
+        padding_size = 64
+        disable_tp = True
+    else:
+        num_embeddings = lm_head.num_embeddings
+        org_num_embeddings = lm_head.org_vocab_size
+        padding_size = lm_head.padding_size
+        disable_tp = lm_head.disable_tp
+
+    qconfig = lm_head_quant_config(quantization) if quantization is not None else None
     # Online methods take their output dtype from the default dtype, which is
     # only the model dtype while the model itself is being built.
     with set_default_torch_dtype(dtype):
         head = ParallelLMHead(
-            lm_head.num_embeddings,
+            num_embeddings,
             lm_head.embedding_dim,
             params_dtype=dtype,
-            org_num_embeddings=lm_head.org_vocab_size,
-            padding_size=lm_head.padding_size,
+            org_num_embeddings=org_num_embeddings,
+            padding_size=padding_size,
             prefix=lm_head.prefix,
-            disable_tp=lm_head.disable_tp,
-            quant_config=lm_head_quant_config(quantization),
+            disable_tp=disable_tp,
+            quant_config=qconfig,
         )
     # Never loaded: the weight reads the source storage, never a copy of it.
     head.weight = ModelWeightParameter(
@@ -364,30 +516,35 @@ def _quantize_copy(lm_head: ParallelLMHead, quantization: QuantSpec) -> Parallel
 
 # Each quantized copy maps to the head it is derived from. Weak keys, and no
 # module attribute, so the copy never owns the source as a submodule.
-_SOURCES: WeakKeyDictionary[Module, tuple[ParallelLMHead, QuantSpec]] = (
-    WeakKeyDictionary()
-)
+_SOURCES: WeakKeyDictionary[
+    Module, tuple[ParallelLMHead, QuantSpec | None, torch.Tensor | None]
+] = WeakKeyDictionary()
 
 
 def quantized_lm_head_copy(
-    lm_head: ParallelLMHead, quantization: QuantSpec
+    lm_head: ParallelLMHead,
+    quantization: QuantSpec | None,
+    vocab_indices: torch.Tensor | None = None,
 ) -> ParallelLMHead:
-    """A ParallelLMHead holding this rank's shard of `lm_head`, quantized.
+    """A ParallelLMHead holding this rank's shard of `lm_head`, quantized
+    and/or trimmed to `vocab_indices`.
 
     `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
     is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
     changes.
     """
-    head = _quantize_copy(lm_head, quantization)
+    head = _quantize_copy(lm_head, quantization, vocab_indices=vocab_indices)
     # Keep it out of layerwise reload, which would re-run
     # process_weights_after_loading on the already-quantized weight.
     get_layerwise_info(head).reset()
-    _SOURCES[head] = (lm_head, quantization)
+    _SOURCES[head] = (lm_head, quantization, vocab_indices)
     logger.info(
-        "Quantized a copy of the lm_head (%d x %d per rank) to %s with %s.",
+        "Created draft lm_head copy (%d x %d per rank, quant=%s, trimmed=%s) "
+        "with %s.",
         head.output_size_per_partition,
         head.input_size_per_partition,
         quantization,
+        vocab_indices is not None,
         type(head.quant_method).__name__,
     )
     return head

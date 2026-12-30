@@ -35,14 +35,19 @@ class DraftEarlyExit:
     """The state of draft early exit and its operations, grouped by caller."""
 
     def __init__(
-        self, max_num_reqs: int, num_speculative_steps: int, device: torch.device
+        self,
+        max_num_reqs: int,
+        num_speculative_steps: int,
+        device: torch.device,
+        default_threshold: float = 0.0,
     ):
         self.max_num_reqs = max_num_reqs
         # The stopping threshold and the draft budget (see _draft_early_exit_kernel).
-        # Until adaptive verification first sets them, a zero threshold drafts
-        # every position.
+        # With adaptive verification, set_stop_params updates both every step;
+        # otherwise default_threshold acts as a fixed survival threshold over
+        # the full draft budget.
         self.stop_params = torch.tensor(
-            [0.0, max_num_reqs * num_speculative_steps],
+            [default_threshold, max_num_reqs * num_speculative_steps],
             dtype=torch.float32,
             device=device,
         )

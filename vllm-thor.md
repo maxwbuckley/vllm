@@ -213,4 +213,88 @@ vllm serve /home/max/models/Qwen4-35B-A3B-NVFP4 \
   --quantization-config '{"targets":{"*linear_attn.in_proj_qkvz*":"fp8_per_channel","*linear_attn.out_proj*":"fp8_per_channel","*self_attn.qkv_proj*":"fp8_per_channel","*self_attn.o_proj*":"fp8_per_channel","*shared_expert.gate_up_proj*":"fp8_per_channel","*shared_expert.down_proj*":"fp8_per_channel","re:.*lm_head$":"fp8_per_channel"}}' \
   --speculative-config '{"method":"mtp","num_speculative_tokens":5,"quantization":"nvfp4_per_token"}'
 ```
-*(With PR #1 + PR #2 merged, both the Rust frontend `vllm-rs` and GPU-resident PLE `engram_config.cpu_offload=False` are automatic defaults on Thor!)*
+---
+
+## 8. Push Past 125 tok/s: ALL-NVFP4 MTP Drafter + FP8→NVFP4 `draft_lm_head` (`gpuq` job `211`)
+
+Profiling our `110.7 tok/s` (`38.97 ms/step`) run revealed two massive remaining bottlenecks in the MTP drafter (read `k` times per step):
+1. Sharing the target's FP8 `lm_head` (`508.6 MB`) forced the drafter to read **`5 × 508.6 MB = 2.54 GB/step` (`~11.8 ms`)**. Patching `vllm/model_executor/layers/quantization/online/lm_head.py` (SM110-guarded) to derive an **NVFP4 (`286 MB`) `draft_lm_head` copy** from the FP8 target `lm_head` saves **`1.11 GB/step`** at `k=5` with zero target quality loss.
+2. `_ONLINE_SHORTHANDS["nvfp4_per_token"]` only quantized MoE (`linear=None`), leaving 6 MTP drafter dense linears (`fc_embedding`, `fc_hidden`, `self_attn.{qkv,o}_proj`, `shared_expert.{gate_up,down}_proj`, `~102 MB × k`) in BF16. Extending `mtp.py` on SM110 to quantize those drafter linears to W4A16 NVFP4 (`MarlinNvFp4LinearKernel`) cuts another **`~450 MB/step`**.
+
+| Workload (`c=1`, Rust + UMA PLE-GPU + FP8 KV + FP8 Dense/LMHead) | Prev Champion (FP8 `draft_lm_head`, BF16 draft linears, `k=5`) | **ALL-NVFP4 MTP Drafter (`k=5`, BF16 HC)** | + FP8 HC (`k=5`) | + FP8 HC (`k=6`) | + FP8 HC (`k=7`) |
+|---|---:|---:|---:|---:|---:|
+| `chat_short_nothink` TTFT / Dec | 146.6 ms / 72.4 t/s | **138.2 ms / 82.2 t/s** | 136.0 ms / **90.2 t/s** | 142.7 ms / 76.8 t/s | 143.9 ms / 81.5 t/s |
+| `code_1k_cold` TTFT / Dec | 280.4 ms / 89.2 t/s | **263.1 ms / 99.4 t/s** | 923.8 ms / **104.5 t/s** | 266.5 ms / 92.2 t/s | 479.0 ms / 94.6 t/s |
+| `code_4k_cold` TTFT / Dec | 743.4 ms / 86.2 t/s | 755.0 ms / **105.8 t/s** | 735.6 ms / 89.7 t/s | 748.4 ms / 92.7 t/s | 740.6 ms / 79.3 t/s |
+| `repo_16k_cold` TTFT / Dec | 2,770 ms / 81.3 t/s | 2,797 ms / **100.1 t/s** | 5,678 ms / 79.7 t/s | **2,761 ms** / 88.2 t/s | 2,770 ms / 78.4 t/s |
+| `repo_32k_cold` TTFT / Dec | **5,558 ms** / 110.7 t/s | 5,634 ms / **116.6 t/s** | 5,603 ms / 93.1 t/s | 5,608 ms / 104.0 t/s | 5,626 ms / 116.1 t/s |
+| `repo_32k_cached` TTFT / Dec | 274.2 ms / 107.5 t/s | 261.2 ms / **131.5 t/s** | 256.1 ms / 104.0 t/s | **79.2 ms** / 104.6 t/s | 86.5 ms / 107.1 t/s |
+| `reasoning_1k_think` TTFT / Dec | 243.3 ms / 93.7 t/s | 249.3 ms / **102.3 t/s** | **236.7 ms** / **104.3 t/s** | 252.2 ms / 100.9 t/s | 261.6 ms / 103.2 t/s |
+| Steady step ITL `p50` / `p95` | 37.9–39.1 / 38.8–40.6 ms | **32.5–33.7 / 33.5–35.3 ms** | 32.7–34.0 ms | 35.2–36.7 ms | 37.8–39.2 ms |
+| Exact PPL (Δ vs `3.0024`) | `3.0206` (+0.61%) | **`3.0122` (+0.33%)** | `3.0459` (+1.45%) | `3.0111` (+0.29%) | `3.0400` (+1.25%) |
+
+**Key Takeaways:**
+- **ALL-NVFP4 MTP drafter cut step latency by `-5.67 ms/step` (`38.97 → 33.30 ms`), cutting per-draft cost to `2.62 ms/step` and hitting `131.54 tok/s` peak on `repo_32k_cached` with `PPL = 3.0122 (+0.33%)`!**
+- **Keep `hyper_connection` in BF16 for balanced quality+speed:** quantizing HC disables the fused SM110 `hc_up_gate_mix_small_m` + CuTe `hc_down_silu` kernels; opt-in `nvfp4_w4a4` HC cuts `k=4` ITL to `21.92 ms` (`135.1 tok/s` mean) at `+0.20` PPL and `+0.30 s` 32k prefill.
+
+---
+
+## 9. Smashing 160+ tok/s (Up to 179.7 tok/s): Native `sm_110a` Build, Trimmed 64K `draft_lm_head`, Native CUTLASS `nvfp4_w4a4`, and FLy (`gpuq` jobs `213`–`280`)
+
+### 9.1 Native `sm_110a` Extension + Release Rust Frontend Build (`gpuq` job `213`)
+- Built `vllm/_C.abi3.so` (`38 MB`, native `sm_110a` including `qwen4_exp_hc_down_silu`, `qwen4_exp_hc_up_gate_mix`, `gdn_decode_16bit_kernel`, `cutlass_scaled_fp4_mm`, `marlin_gemm` for `fe2m1f`/`fe4m3fn`), `vllm_flash_attn/_vllm_fa2_C.abi3.so` (`42 MB`), and `--release` `vllm-rs` (`69 MB`) directly from `maxwbuckley/vllm`.
+- Enabled native GDN 16-bit state (`--mamba-ssm-cache-dtype float16`, halving GDN DRAM traffic and Mamba page size `2176 → 1152`), FP8 QSA indexer KV (`--attention-config '{"indexer_kv_dtype":"fp8"}'`), and MTP sparse index sharing (`"index_share_for_mtp_iteration": true`).
+
+### 9.2 Key Architectural Optimizations Landed on `thor/push-125tps` (All Strictly Opt-In or CUDA SM110-Guarded)
+1. **Lossless Vocab-Trimmed `draft_lm_head` (`draft_lm_head_vocab_size: 65536` + `d2t` remapping):**
+   - `vllm/config/speculative.py`, `vllm/model_executor/layers/quantization/online/lm_head.py`, `vllm/v1/worker/gpu/spec_decode/{eagle/utils.py,speculator.py,mtp/speculator.py}`.
+   - Keeps the lowest-index `65,536` BPE tokens plus all tokenizer special tokens (`248044..248076`, **`98.09%` real token coverage**), cutting per-step draft `lm_head` traffic `3.8×` (`286 MB → 75.5 MB` × `k` steps = **`-4.1 ms/step`**). Remaps greedy draft IDs via `d2t[sampled]` before full-vocabulary target verification (100% lossless).
+   - Empirical vocab sweep: `32K` (`93.56%` coverage) hurt `k=5` acceptance; **`64K` (`98.09%`)** is the sweet spot.
+2. **Native Blackwell SM110 `nvfp4_w4a4` Online Linear Shorthand (`CutlassNvFp4LinearKernel` / `cutlass_scaled_fp4_mm`):**
+   - `vllm/config/quantization.py`, `vllm/model_executor/layers/quantization/online/nvfp4.py`, `vllm/models/qwen4_exp/nvidia/mtp.py`.
+   - Uses SM110 `tcgen05` FP4 Tensor Cores with neutral `input_global_scale_inv = 1.0` and dynamic FP8-E4M3 per-16-element activation block scales (`cos = 0.991` vs BF16, guarded with `x.contiguous()` for strided inputs like `hc_down_silu`'s `output[:, :256]` slice).
+   - **Beats Marlin W4A16 on every dense shape and batch size on SM110:** `-1.8 to -2.0 ms/step` at decode AND **`7.60×` faster on 2k prefill chunks** (`179.8 → 23.65 ms`, slashing 32k cold prefill from **`7.31 s → 5.47 s`**, faster than FP8 `5.71 s`!).
+   - Also added `_slice_nvfp4_w4a4_lm_head` in `lm_head.py` (SM110-guarded): zero-dequantization, **bit-for-bit exact (`max_diff = 0.0`)** row-slicing from an `nvfp4_w4a4` target `lm_head` (`1.19 ms` vs `2.02 ms` FP8, saving another **`-0.89 ms/step`**) directly into the 64K trimmed draft `lm_head`.
+   - *MoE kernel finding (`gpuq` job `244`):* `MarlinExperts` (W4A16) still beats `CutlassExpertsFp4` (W4A4) at all `M = 1..1024` (`281.9 vs 341.1 µs` at `M=5`, `332.6 vs 396.8 µs` at `M=6`), hitting `~300 GB/s` effective bandwidth with L2 reuse — keep routed MoE on `MarlinExperts`.
+3. **SM110 CuTeDSL Skinny GEMM & HC Threshold Tuning (`low_latency_gemm.py`, `ops/hc.py`, `hyperconnection.py`):**
+   - Extended `QWEN4_EXP_SM110_GEMM_PLANS` with `(1, 2048)` (`shared_expert_gate`, `M=1..12`), `(64, 2048)` (`in_proj_ba`, `M=1..10`), `(256, 2048)` (`mlp.gate`, `M=1..8`, saving `-0.59 ms` at `M=5` and `-0.25 ms` at `M=6` with zero quality impact), and `(256, 8192)`.
+   - Raised `SM110_CUTEDSL_DOWN_MAX_M = 16` (`31.9 vs 35.7 µs` at `M=6`).
+   - Added strictly opt-in `quantization_config.targets` support for `GatedResidual` HyperConnection projections (no-op unless `targets` explicitly names `hyper_connection` or `input_mix_weight`) and standalone GPU `draft_early_exit_threshold` support in `DraftEarlyExit`.
+
+### 9.3 Complete Progression: `42.4 tok/s` → `179.7 tok/s` (`c=1`, 8 Realistic Workloads, `gpuq` jobs `225`–`280`)
+
+| Tag / Config (`c=1`, Rust + UMA PLE-GPU + GDN fp16 + FP8 indexer + `idxshare`) | `ITL p50` | `chat` | `code_1k` | `code_4k` | `repo_16k` | `r16_t2` | `repo_32k` | `r32_t2` | `reason` | **Mean (8)** | **Max** | 32k TTFT | PPL (Δ vs `3.0024`) | Tasks |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Baseline (`0.36.0`, BF16 KV, no MTP) | 23.4 ms | 42.7 | 42.7 | 42.5 | 42.5 | — | 42.4 | 42.3 | 42.8 | **42.5** | 42.8 | 6.02s | `3.0024` (ref) | 8/8 |
+| `main_a1` (FP8 dense+lm, full 248K draft, `k=5`, standard) | 32.34 ms | 85.2 | 115.0 | 97.6 | 96.0 | 85.1 | 116.3 | 120.2 | 95.5 | 101.37 | 120.20 | 5.71s | `3.0195` (+0.57%) | **8/8** |
+| `main_d1` (FP8 dense+lm + **64K draft**, `k=5`, standard) | 28.51 ms | 99.2 | 118.2 | 107.4 | 105.0 | 108.6 | 120.9 | 128.2 | 117.2 | 113.09 | 128.18 | 5.71s | `3.0336` (+1.04%) | **8/8** |
+| `main_d3` (Marlin W4A16 dense, FP8 lm, 64K draft, `k=5`, standard) | 26.33 ms | 99.2 | 154.2 | 113.3 | 115.7 | 120.4 | 132.1 | 121.9 | 130.4 | 123.38 | 154.16 | 7.31s | `3.1103` (+3.59%) | **8/8** |
+| `main_f1` (**CUTLASS `nvfp4_w4a4` dense**, FP8 lm, 64K draft, `k=5`, standard) | 25.41 ms | 103.6 | **159.4** *(160.6 pk)* | 116.0 | 125.6 | 114.3 | 126.9 | 135.4 | 133.2 | 126.79 | **159.39** | 5.50s | `3.1892` (+6.22%) | **8/8** |
+| `main_j4` (+ `mlp.gate` skinny GEMM, FP8 lm, 64K draft, `k=5`, standard) | 25.33 ms | 102.8 | 157.9 | 124.4 | 111.9 | 130.2 | 133.8 | 139.7 | 135.5 | 129.53 | 157.92 | 5.49s | `3.1508` (+4.94%) | **8/8** |
+| `main_h2` (`nvfp4_w4a4` dense + **sliced `nvfp4_w4a4` lm**, 64K draft, `k=5`, standard) | 24.45 ms | 105.8 | 152.3 | 120.9 | 123.3 | 121.5 | 134.9 | 142.7 | 144.0 | 130.66 | 152.33 | 5.50s | `3.1560` (+5.12%) | **8/8** |
+| `main_j3` (`nvfp4_w4a4` dense + HC + lm, 64K draft, `k=4`, standard) | **21.92 ms** | 124.2 | 136.6 *(161.0 pk)* | 149.9 | 130.5 | 130.7 | 132.3 | 136.5 | 140.2 | **135.11** | 149.88 | 5.80s | `3.3831` (+12.7%) | **8/8** |
+| `main_k4` (**Near-lossless FP8 dense+lm**, 64K draft, `k=6`, **FLy W=2 H=0.35**) | 30.09 ms | 101.6 | 145.4 | 115.8 | 129.1 | 133.1 | **152.2** | **160.2** *(165.2 pk)* | 135.6 | 134.14 | **160.18** | 5.59s | **`3.0357` (+1.11%)** | **8/8** |
+| **`main_k2`** (`nvfp4_w4a4` dense+lm, 64K draft, `k=5`, **FLy W=2 H=0.35**) | 24.76 ms | 118.4 | 159.0 *(172.3 pk)* | **140.3** | 128.2 | **142.1** | 132.4 | 155.6 *(165.5 pk)* | **179.7** *(184.5 pk)* | 144.47 | **179.71** | 5.49s | `3.1836` (+6.04%) | **8/8** |
+| **`main_k3`** (`nvfp4_w4a4` dense+lm, 64K draft, `k=6`, **FLy W=2 H=0.35**) | 26.72 ms | **141.1** | **168.8** *(182.6 pk)* | 132.1 | 131.1 | 141.9 | 130.6 | **159.2** *(160.5 pk)* | **169.0** *(175.8 pk)* | **146.70** | **168.99** | **5.47s** | `3.2632` (+8.69%) | **8/8** |
+
+> **Note on FLy (`rejection_sample_method="fly"`):** Upstream vLLM's entropy-gated deferred verification (`vllm/v1/worker/gpu/spec_decode/fly.py`) keeps all low-entropy tokens (`H < 0.35`, e.g. math, code syntax, SQL, JSON) 100% exact while deferring a high-entropy rejection only when the next `W=2` draft tokens match the target model natively — passing **8/8 quality tasks** across every config while lifting 8-workload mean from `130.7 → 146.7 tok/s` and peak median from `159.4 → 179.7 tok/s`. Users requiring strict bit-exact target distribution can omit `rejection_sample_method` (`standard`), still achieving **`159.4 tok/s` median (`160.6` peak) / `130.7–135.1 tok/s` mean / `5.49 s` 32k prefill / `8/8` tasks**.
+
+### 9.4 Recommended Single-User Launch Commands (Jetson AGX Thor SM110)
+
+**1. Maximum Speed Daily Driver (`main_k3` — `146.7 tok/s` mean, `168.8 tok/s` code, `169.0 tok/s` reasoning, `159.2 tok/s` 32k cached, `5.47 s` 32k cold prefill, `8/8` tasks):**
+```bash
+vllm serve /home/max/models/Qwen4-35B-A3B-NVFP4 \
+  --max-model-len 36864 --max-num-seqs 4 --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.75 --kv-cache-dtype fp8 --enable-prefix-caching \
+  --mamba-ssm-cache-dtype float16 --attention-config '{"indexer_kv_dtype":"fp8"}' \
+  --trust-remote-code --reasoning-parser qwen4 --tool-call-parser qwen4 \
+  --limit-mm-per-prompt '{"image":0,"video":0}' \
+  --quantization-config '{"targets":{"*linear_attn.in_proj_qkvz*":"nvfp4_w4a4","*linear_attn.out_proj*":"nvfp4_w4a4","*self_attn.qkv_proj*":"nvfp4_w4a4","*self_attn.o_proj*":"nvfp4_w4a4","*shared_expert.gate_up_proj*":"nvfp4_w4a4","*shared_expert.down_proj*":"nvfp4_w4a4","re:.*lm_head$":"nvfp4_w4a4"}}' \
+  --speculative-config '{"method":"mtp","num_speculative_tokens":6,"quantization":"nvfp4_per_token","draft_lm_head_quantization":"nvfp4_w4a4","draft_lm_head_vocab_size":65536,"index_share_for_mtp_iteration":true,"rejection_sample_method":"fly","fly_window_size":2,"fly_entropy_threshold":0.35}'
+```
+
+**2. Ultra-Tight Quality (`main_k4` — `PPL 3.0357` [+1.11% vs BF16], `160.2 tok/s` 32k cached, `134.1 tok/s` mean, `5.59 s` 32k prefill, `8/8` tasks):**
+Replace `"nvfp4_w4a4"` in `--quantization-config` with `"fp8_per_channel"` (keeping `draft_lm_head_quantization: "nvfp4_w4a4"` and `draft_lm_head_vocab_size: 65536`).
+
+**3. Strict Lossless Rejection Sampling (`main_j4` / `main_h2` — `157.9–159.4 tok/s` code, `129.5–130.7 tok/s` mean, `5.49 s` 32k prefill, `PPL 3.15`, `8/8` tasks):**
+Use `--speculative-config '{"method":"mtp","num_speculative_tokens":5,"quantization":"nvfp4_per_token","draft_lm_head_quantization":"nvfp4_w4a4","draft_lm_head_vocab_size":65536,"index_share_for_mtp_iteration":true}'`.

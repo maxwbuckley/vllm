@@ -248,7 +248,9 @@ class DraftModelSpeculator(BaseSpeculator):
         self.enable_adaptive_verification = (
             self.speculative_config.enable_adaptive_verification
         )
-        self.use_acceptance_estimator = self.enable_adaptive_verification
+        self.use_acceptance_estimator = self.enable_adaptive_verification or bool(
+            self.speculative_config.draft_early_exit
+        )
         self.acceptance_estimator: OnlineAcceptanceEstimator | None = None
         # Set by autoregressive drafters with draft_early_exit.
         self.early_exit: DraftEarlyExit | None = None
@@ -674,6 +676,9 @@ class DraftModelSpeculator(BaseSpeculator):
         else:
             sampled = greedy_argmax(logits)
         self._maybe_predict_acceptance(logits, idx_mapping, draft_step)
+        d2t = getattr(self.model, "draft_to_target_token_ids", None)
+        if d2t is not None:
+            sampled = d2t[sampled]
         return sampled
 
     def _maybe_predict_acceptance(

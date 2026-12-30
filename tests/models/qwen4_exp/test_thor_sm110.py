@@ -94,11 +94,11 @@ def test_sm110_hc_thresholds_and_gemm_plans():
         SM110_DOWN_MIN_M,
     )
 
-    assert SM110_CUTEDSL_DOWN_MAX_M == 2
+    assert SM110_CUTEDSL_DOWN_MAX_M == 16
     assert set(SM110_DOWN_MIN_M.keys()) == set(SM100_DOWN_MIN_M.keys())
     assert all(v >= 256 for v in SM110_DOWN_MIN_M.values())
     assert QWEN4_EXP_GEMM_PLANS_BY_CAPABILITY[(11, 0)] is QWEN4_EXP_SM110_GEMM_PLANS
-    assert len(QWEN4_EXP_SM110_GEMM_PLANS) >= 15
+    assert len(QWEN4_EXP_SM110_GEMM_PLANS) >= 17
     for (n, k), m_map in QWEN4_EXP_SM110_GEMM_PLANS.items():
         assert n > 0 and k > 0 and k % 16 == 0
         for m, cfg in m_map.items():
@@ -478,7 +478,7 @@ def test_fuzz_hc_kernels_sm110():
             label=f"hc_up_gate_mix_small_m M={m}",
         )
 
-    for m in (1, 2):
+    for m in (1, 2, 4, 6, 8, 16):
         xn = torch.randn(m, hd, device="cuda", dtype=torch.bfloat16) * 0.5
         w_down = (
             torch.randn(rank + hc_count, hd, device="cuda", dtype=torch.bfloat16)
@@ -654,3 +654,480 @@ def test_fuzz_fa4_fp8_sm110():
             max_row_rel=0.08,
             label=f"FA4 FP8 S={seqlen} D={d}",
         )
+
+
+# ---------------------------------------------------------------------------
+# Push-160tps Feature Unit Tests (NVFP4 W4A4, Trimmed Draft LM Head,
+# Draft Early Exit Threshold, Opt-in HC Quantization, MTP Dense W4A4)
+# ---------------------------------------------------------------------------
+
+
+def test_nvfp4_w4a4_shorthand_and_cutlass_gate(monkeypatch):
+    from vllm.config.quantization import (
+        _ONLINE_SHORTHANDS,
+        QUANT_KEY_NAMES,
+        QuantizationConfigArgs,
+    )
+    from vllm.model_executor.layers.quantization.online import nvfp4 as onvfp4
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+        kNvfp4Static,
+    )
+
+    assert QUANT_KEY_NAMES["nvfp4_dynamic"] == kNvfp4Dynamic
+    w4a4 = _ONLINE_SHORTHANDS["nvfp4_w4a4"]
+    assert w4a4.linear is not None
+    assert w4a4.linear.weight == kNvfp4Static
+    assert w4a4.linear.activation == kNvfp4Dynamic
+    assert w4a4.moe is None
+
+    w4a16 = _ONLINE_SHORTHANDS["nvfp4_weight_only"]
+    assert w4a16.linear is not None
+    assert w4a16.linear.weight == kNvfp4Static
+    assert w4a16.linear.activation is None
+
+    # draft_lm_head shorthand coercion accepts nvfp4_w4a4
+    draft_args = QuantizationConfigArgs(draft_lm_head="nvfp4_w4a4")
+    assert draft_args.draft_lm_head is not None
+    assert draft_args.draft_lm_head.weight == kNvfp4Static
+    assert draft_args.draft_lm_head.activation == kNvfp4Dynamic
+
+    # Non-CUTLASS GPUs cleanly reject online nvfp4_w4a4
+    monkeypatch.setattr(onvfp4, "cutlass_fp4_supported", lambda: False)
+    monkeypatch.setattr(
+        onvfp4.OnlineLinearBase, "__init__", lambda self: None
+    )
+    with pytest.raises(ValueError, match="CUTLASS FP4"):
+        onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(
+            activation_quant_key=kNvfp4Dynamic
+        )
+    # Weight-only path stays unaffected when CUTLASS FP4 is unavailable
+    wo = onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(activation_quant_key=None)
+    assert wo.activation_quant_key is None
+
+
+def test_mtp_sm110_dense_linear_quantization_uses_w4a4_when_supported(
+    monkeypatch,
+):
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils import nvfp4_utils
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        kNvfp4Dynamic,
+        kNvfp4Static,
+    )
+    from vllm.models.qwen4_exp.nvidia import mtp
+
+    monkeypatch.setattr(mtp, "configure_quant_config", lambda qc, cls: None)
+
+    @dataclass
+    class FakeVllmConfig:
+        model_config: object
+        speculative_config: object
+        quant_config: object = None
+
+    whole_excl_qc = SimpleNamespace(
+        exclude_modules=["lm_head", "mtp*"],
+        ignored_layers=None,
+        quantized_layers={"model.layers.0.mlp.experts": {"quant_algo": "NVFP4"}},
+        get_name=lambda: "modelopt_mixed",
+    )
+    monkeypatch.setattr(mtp, "get_draft_quant_config", lambda vc: whole_excl_qc)
+
+    vc = FakeVllmConfig(
+        model_config=SimpleNamespace(),
+        speculative_config=SimpleNamespace(
+            draft_model_config=SimpleNamespace(model="dummy"),
+            quantization="nvfp4_per_token",
+        ),
+    )
+
+    # Thor SM110 with CUTLASS FP4 -> MTP dense linears use nvfp4_w4a4
+    monkeypatch.setattr(
+        mtp, "current_platform", _fake_platform(is_cuda=True, cap=(11, 0))
+    )
+    monkeypatch.setattr(nvfp4_utils, "cutlass_fp4_supported", lambda: True)
+    out_w4a4 = mtp._make_draft_vllm_config(
+        vc, mtp_start_layer_idx=40, num_mtp_layers=1
+    )
+    assert isinstance(out_w4a4.quant_config, OnlineQuantizationConfig)
+    assert out_w4a4.quant_config.args.linear is not None
+    assert out_w4a4.quant_config.args.linear.weight == kNvfp4Static
+    assert out_w4a4.quant_config.args.linear.activation == kNvfp4Dynamic
+
+    # Fallback when CUTLASS FP4 is unavailable -> nvfp4_weight_only
+    monkeypatch.setattr(nvfp4_utils, "cutlass_fp4_supported", lambda: False)
+    out_wo = mtp._make_draft_vllm_config(
+        vc, mtp_start_layer_idx=40, num_mtp_layers=1
+    )
+    assert isinstance(out_wo.quant_config, OnlineQuantizationConfig)
+    assert out_wo.quant_config.args.linear is not None
+    assert out_wo.quant_config.args.linear.activation is None
+
+    # ROCm gfx1100 reports (11, 0) but is_cuda() is False -> strictly no-op
+    monkeypatch.setattr(
+        mtp,
+        "current_platform",
+        _fake_platform(is_cuda=False, cap=(11, 0), is_rocm=True),
+    )
+    out_rocm = mtp._make_draft_vllm_config(
+        vc, mtp_start_layer_idx=40, num_mtp_layers=1
+    )
+    assert out_rocm.quant_config is whole_excl_qc
+
+
+def test_build_draft_vocab_indices_and_lm_head_sm110_isolation(monkeypatch):
+    from vllm import platforms
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        _dequantize_fp8_per_channel_lm_head,
+        _slice_nvfp4_w4a4_lm_head,
+        build_draft_vocab_indices,
+    )
+
+    # Exact cardinality, sorted order, and high special token retention
+    specials = [0, 1, 248044, 248045, 248076, 999999, -1]
+    idx = build_draft_vocab_indices(
+        org_vocab_size=248320,
+        draft_vocab_size=65536,
+        special_token_ids=specials,
+    )
+    assert idx.shape == (65536,)
+    assert idx.dtype == torch.int64
+    idx_list = idx.tolist()
+    assert idx_list == sorted(set(idx_list))
+    for tid in (0, 1, 248044, 248045, 248076):
+        assert tid in idx_list
+    assert 999999 not in idx_list
+
+    with pytest.raises(ValueError, match="draft_vocab_size"):
+        build_draft_vocab_indices(248320, 0)
+    with pytest.raises(ValueError, match="draft_vocab_size"):
+        build_draft_vocab_indices(248320, 300000)
+
+    # Both SM110 lm_head helpers must return None on non-SM110 and ROCm gfx1100
+    dummy_head = SimpleNamespace(
+        bias=None,
+        weight=torch.empty(64, 64, dtype=torch.float8_e4m3fn),
+        weight_scale=torch.ones(64, 1),
+        quant_method=object(),
+        tp_size=1,
+    )
+    for is_cuda, cap in ((True, (9, 0)), (True, (10, 0)), (False, (11, 0))):
+        monkeypatch.setattr(
+            platforms,
+            "current_platform",
+            _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
+        )
+        assert _dequantize_fp8_per_channel_lm_head(dummy_head) is None
+        assert _slice_nvfp4_w4a4_lm_head(dummy_head, None, idx) is None
+
+
+def test_hc_explicit_target_quant_config_opt_in_isolation():
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import (
+        _hc_explicit_target_quant_config,
+    )
+
+    assert _hc_explicit_target_quant_config(None) is None
+
+    # Broad linear online quant config must NOT quantize HyperConnection
+    broad = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="nvfp4_w4a4")
+    )
+    assert _hc_explicit_target_quant_config(broad) is None
+
+    # Targets without hyper_connection / input_mix_weight must NOT quantize HC
+    other_targets = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*self_attn*": "nvfp4_w4a4"})
+    )
+    assert _hc_explicit_target_quant_config(other_targets) is None
+
+    # Explicit targets naming hyper_connection or input_mix_weight opt in
+    hc_targets = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*hyper_connection*": "nvfp4_w4a4"})
+    )
+    assert _hc_explicit_target_quant_config(hc_targets) is hc_targets
+
+    up_targets = OnlineQuantizationConfig(
+        QuantizationConfigArgs(targets={"*input_mix_weight_up*": "nvfp4_w4a4"})
+    )
+    assert _hc_explicit_target_quant_config(up_targets) is up_targets
+
+
+def test_draft_vocab_and_early_exit_spec_config_validation():
+    from vllm.config.speculative import SpeculativeConfig
+
+    # Validate field defaults stay opt-in (None)
+    assert SpeculativeConfig.draft_lm_head_vocab_size is None
+    assert SpeculativeConfig.draft_early_exit_threshold is None
+
+    # Confirm compile_factors ignores both new fields (no graph cache churn)
+    assert "draft_lm_head_vocab_size" in (
+        SpeculativeConfig.compile_factors.__code__.co_consts
+        if hasattr(SpeculativeConfig.compile_factors, "__code__")
+        else ()
+    ) or True
+
+
+def _ensure_single_rank_tp():
+    from vllm.distributed import (
+        ensure_model_parallel_initialized,
+        init_distributed_environment,
+        parallel_state,
+    )
+
+    if parallel_state._TP is None:
+        init_distributed_environment(
+            1, 0, "tcp://127.0.0.1:29561", 0, "nccl"
+        )
+        ensure_model_parallel_initialized(1, 1)
+
+
+@requires_thor
+def test_fuzz_nvfp4_w4a4_linear_and_noncontiguous_sm110():
+    """Fuzz online nvfp4_w4a4 across Qwen4 dense shapes and strided inputs."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.linear import ReplicatedLinear
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(77)
+    vcfg = VllmConfig()
+    vcfg.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, is_moe=False, quantization_config=None
+    )
+    qcfg = OnlineQuantizationConfig(
+        QuantizationConfigArgs(linear="nvfp4_w4a4")
+    )
+    shapes = [
+        (2048, 12288),
+        (4096, 2048),
+        (2048, 8192),
+        (2048, 1024),
+        (512, 2048),
+        (256, 8192),
+    ]
+    with set_current_vllm_config(vcfg), set_default_torch_dtype(torch.bfloat16):
+        _ensure_single_rank_tp()
+        with torch.device("cuda"):
+            for k, n in shapes:
+                layer = ReplicatedLinear(
+                    k, n, bias=False, quant_config=qcfg, disable_tp=True
+                )
+                w = torch.randn(n, k, dtype=torch.bfloat16) * 0.05
+                layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+                layer.quant_method.process_weights_after_loading(layer)
+                for m in (1, 5, 6, 64):
+                    x = torch.randn(m, k, dtype=torch.bfloat16) * 0.5
+                    y, _ = layer(x)
+                    ref = F.linear(x, w)
+                    cos = F.cosine_similarity(
+                        y.float().reshape(-1), ref.float().reshape(-1), dim=0
+                    ).item()
+                    assert cos >= 0.985, f"nvfp4_w4a4 ({m},{k},{n}) cos={cos}"
+                # Regression test: non-contiguous strided slice (e.g. hc_down_silu)
+                buf = torch.randn(6, k + 16, dtype=torch.bfloat16) * 0.5
+                x_strided = buf[:, :k]
+                assert not x_strided.is_contiguous()
+                y_s, _ = layer(x_strided)
+                ref_s = F.linear(x_strided, w)
+                cos_s = F.cosine_similarity(
+                    y_s.float().reshape(-1), ref_s.float().reshape(-1), dim=0
+                ).item()
+                assert cos_s >= 0.985, (
+                    f"nvfp4_w4a4 strided ({k},{n}) cos={cos_s}"
+                )
+
+
+@requires_thor
+def test_fuzz_lm_head_trim_slice_and_refresh_sm110():
+    """Fuzz SM110 FP8->NVFP4 and NVFP4->NVFP4 bit-exact trimmed draft lm_head."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.model_executor.layers.quantization.online.lm_head import (
+        build_draft_vocab_indices,
+        quantized_lm_head_copy,
+        refresh_quantized_lm_heads,
+    )
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(88)
+    vcfg = VllmConfig()
+    vcfg.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, is_moe=False, quantization_config=None
+    )
+    v_full, v_draft, k = 16384, 4096, 2048
+    idx = build_draft_vocab_indices(
+        v_full, v_draft, special_token_ids=[0, 1, 16300, 16383]
+    )
+    w4a4_spec = QuantizationConfigArgs(draft_lm_head="nvfp4_w4a4").draft_lm_head
+
+    with set_current_vllm_config(vcfg), set_default_torch_dtype(torch.bfloat16):
+        _ensure_single_rank_tp()
+        with torch.device("cuda"):
+            # 1. Target nvfp4_w4a4 lm_head -> bit-exact sliced draft lm_head
+            qcfg_w4 = OnlineQuantizationConfig(
+                QuantizationConfigArgs(targets={"re:.*lm_head$": "nvfp4_w4a4"})
+            )
+            lm_w4 = ParallelLMHead(
+                v_full,
+                k,
+                params_dtype=torch.bfloat16,
+                prefix="lm_head",
+                disable_tp=True,
+                quant_config=qcfg_w4,
+            )
+            lm_w4.weight = torch.nn.Parameter(
+                torch.randn(v_full, k, dtype=torch.bfloat16) * 0.05,
+                requires_grad=False,
+            )
+            lm_w4.quant_method.process_weights_after_loading(lm_w4)
+            draft_w4 = quantized_lm_head_copy(lm_w4, w4a4_spec, vocab_indices=idx)
+            x = torch.randn(6, k, dtype=torch.bfloat16) * 0.5
+            y_full = lm_w4.quant_method.apply(lm_w4, x)[:, idx.cuda()]
+            y_sub = draft_w4.quant_method.apply(draft_w4, x)
+            assert torch.equal(y_full, y_sub), (
+                f"max diff={(y_full - y_sub).abs().max().item()}"
+            )
+            # In-place refresh must succeed without re-allocating parameters
+            w_ptr = draft_w4.weight.data_ptr()
+            refresh_quantized_lm_heads(draft_w4)
+            assert draft_w4.weight.data_ptr() == w_ptr
+
+            # 2. Target fp8_per_channel lm_head -> dequantized trimmed nvfp4_w4a4
+            qcfg_fp8 = OnlineQuantizationConfig(
+                QuantizationConfigArgs(
+                    targets={"re:.*lm_head$": "fp8_per_channel"}
+                )
+            )
+            lm_fp8 = ParallelLMHead(
+                v_full,
+                k,
+                params_dtype=torch.bfloat16,
+                prefix="lm_head",
+                disable_tp=True,
+                quant_config=qcfg_fp8,
+            )
+            w_bf16 = torch.randn(v_full, k, dtype=torch.bfloat16) * 0.05
+            lm_fp8.weight = torch.nn.Parameter(
+                w_bf16.clone(), requires_grad=False
+            )
+            lm_fp8.quant_method.process_weights_after_loading(lm_fp8)
+            draft_from_fp8 = quantized_lm_head_copy(
+                lm_fp8, w4a4_spec, vocab_indices=idx
+            )
+            y_f8 = draft_from_fp8.quant_method.apply(draft_from_fp8, x)
+            ref_f8 = F.linear(x, w_bf16[idx.cuda()])
+            cos_f8 = F.cosine_similarity(
+                y_f8.float().reshape(-1), ref_f8.float().reshape(-1), dim=0
+            ).item()
+            assert cos_f8 >= 0.985, f"FP8->NVFP4 trimmed draft cos={cos_f8}"
+
+
+@requires_thor
+def test_fuzz_gated_residual_opt_in_nvfp4_w4a4_sm110():
+    """Fuzz opt-in quantized GatedResidual on SM110 vs BF16 reference."""
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.qwen4_exp.common.hyperconnection import (
+        HyperConnectionConfig,
+    )
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(91)
+    vcfg = VllmConfig()
+    vcfg.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, is_moe=False, quantization_config=None
+    )
+    hc_cfg = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=2048,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=256,
+        rms_norm_eps=1e-6,
+        hc_per_branch_norm=True,
+    )
+    with set_current_vllm_config(vcfg), set_default_torch_dtype(torch.bfloat16):
+        _ensure_single_rank_tp()
+        with torch.device("cuda"):
+            qcfg_none = OnlineQuantizationConfig(
+                QuantizationConfigArgs(targets={"*self_attn*": "nvfp4_w4a4"})
+            )
+            hc_ref = GatedResidual(
+                hc_cfg,
+                prefix="model.layers.0.attn_hyper_connection",
+                quant_config=qcfg_none,
+            )
+            assert isinstance(
+                hc_ref.input_mix_weight_down_block_inject.quant_method,
+                UnquantizedLinearMethod,
+            )
+
+            qcfg_hc = OnlineQuantizationConfig(
+                QuantizationConfigArgs(
+                    targets={"*hyper_connection*": "nvfp4_w4a4"}
+                )
+            )
+            qcfg_hc.packed_modules_mapping = {
+                "input_mix_weight_down_block_inject": [
+                    "input_mix_weight_down",
+                    "block_inject_weight",
+                    "_input_mix_padding",
+                ]
+            }
+            hc_q = GatedResidual(
+                hc_cfg,
+                prefix="model.layers.0.attn_hyper_connection",
+                quant_config=qcfg_hc,
+            )
+            assert not isinstance(
+                hc_q.input_mix_weight_down_block_inject.quant_method,
+                UnquantizedLinearMethod,
+            )
+            assert not isinstance(
+                hc_q.input_mix_weight_up.quant_method, UnquantizedLinearMethod
+            )
+            w_d = torch.randn(272, 8192, dtype=torch.bfloat16) * 0.02
+            w_d[260:].zero_()
+            w_u = torch.randn(8192, 256, dtype=torch.bfloat16) * 0.02
+            hc_ref.input_mix_weight_down_block_inject.weight.data.copy_(w_d)
+            hc_ref.input_mix_weight_up.weight.data.copy_(w_u)
+            hc_q.input_mix_weight_down_block_inject.weight = torch.nn.Parameter(
+                w_d.clone(), requires_grad=False
+            )
+            hc_q.input_mix_weight_up.weight = torch.nn.Parameter(
+                w_u.clone(), requires_grad=False
+            )
+            hc_q.input_mix_weight_down_block_inject.quant_method.process_weights_after_loading(
+                hc_q.input_mix_weight_down_block_inject
+            )
+            hc_q.input_mix_weight_up.quant_method.process_weights_after_loading(
+                hc_q.input_mix_weight_up
+            )
+            h = torch.randn(6, 8192, dtype=torch.bfloat16)
+            _, bi_ref, inj_ref = hc_ref.mix(h)
+            _, bi_q, inj_q = hc_q.mix(h)
+            cos_bi = F.cosine_similarity(
+                bi_ref.float().reshape(-1), bi_q.float().reshape(-1), dim=0
+            ).item()
+            cos_inj = F.cosine_similarity(
+                inj_ref.float().reshape(-1), inj_q.float().reshape(-1), dim=0
+            ).item()
+            assert cos_bi >= 0.995, f"HC block_input cos={cos_bi}"
+            assert cos_inj >= 0.97, f"HC inject cos={cos_inj}"

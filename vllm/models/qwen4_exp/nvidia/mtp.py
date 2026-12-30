@@ -176,9 +176,14 @@ def _make_draft_vllm_config(
                 speculative_config.quantization == "nvfp4_per_token"
                 and base_args.linear is None
             ):
-                base_args.linear = deepcopy(
-                    _ONLINE_SHORTHANDS["nvfp4_weight_only"].linear
+                from vllm.model_executor.layers.quantization.utils.nvfp4_utils import (
+                    cutlass_fp4_supported,
                 )
+
+                shorthand_name = (
+                    "nvfp4_w4a4" if cutlass_fp4_supported() else "nvfp4_weight_only"
+                )
+                base_args.linear = deepcopy(_ONLINE_SHORTHANDS[shorthand_name].linear)
             base_args.ignore = list(base_args.ignore) + [
                 "*hyper_connection*",
                 "*mlp.gate",

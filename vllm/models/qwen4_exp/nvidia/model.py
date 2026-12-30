@@ -361,10 +361,12 @@ class Qwen4ExpDecoderLayer(nn.Module):
         self.attn_hyper_connection = GatedResidual(
             hc_config,
             prefix=maybe_prefix(prefix, "attn_hyper_connection"),
+            quant_config=quant_config,
         )
         self.mlp_hyper_connection = GatedResidual(
             hc_config,
             prefix=maybe_prefix(prefix, "mlp_hyper_connection"),
+            quant_config=quant_config,
         )
 
     def forward(
@@ -579,6 +581,7 @@ class Qwen4ExpModel(EagleModelMixin, nn.Module):
                 hc_config,
                 use_combine=False,
                 prefix=maybe_prefix(prefix, "hyper_connection_mixer"),
+                quant_config=vllm_config.quant_config,
             )
         else:
             self.hyper_connection_mixer = None
@@ -901,7 +904,19 @@ class Qwen4ExpForCausalLM(
         )
         self.set_moe_parameters(self.model.layers)
         enable_qwen4_exp_low_latency_gemm(self, self.model_config.dtype)
-        if self.model_config.dtype == torch.bfloat16:
+        if self.model_config.dtype == torch.bfloat16 and any(
+            getattr(
+                getattr(layer, "attn_hyper_connection", None),
+                "_use_hc_down_silu",
+                False,
+            )
+            or getattr(
+                getattr(layer, "mlp_hyper_connection", None),
+                "_use_hc_down_silu",
+                False,
+            )
+            for layer in self.model.layers
+        ):
             # Precompile the fused HC down+SiLU kernels for every CUDA-graph
             # capture size in the fused dispatch range, so no CuTe-DSL JIT
             # happens during graph capture. On SM110 (Thor), CuTe hc_down_silu

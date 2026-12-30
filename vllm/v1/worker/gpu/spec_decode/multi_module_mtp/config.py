@@ -12,7 +12,11 @@ class MultiModuleMTPSpeculatorConfig(MTPSpeculatorConfig):
     # Each draft step runs its own MTP module.
     one_token_draft_decodes = False
     # Draft early exit loops over one captured draft step.
-    supported_options = MTPSpeculatorConfig.supported_options - {"draft_early_exit"}
+    supported_options = MTPSpeculatorConfig.supported_options - {
+        "draft_early_exit",
+        "draft_early_exit_threshold",
+        "draft_lm_head_vocab_size",
+    }
 
     @property
     def num_prefill_lookahead_tokens(self) -> int:
