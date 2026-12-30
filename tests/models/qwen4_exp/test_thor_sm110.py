@@ -906,6 +906,39 @@ def test_hc_explicit_target_quant_config_opt_in_isolation(monkeypatch):
     assert nvhc._hc_explicit_target_quant_config(mixed_targets, attn_up) is None
     assert nvhc._hc_explicit_target_quant_config(mixed_targets, attn_down) is None
 
+    # Regex alternation combining narrow HC branch + broad non-HC branch
+    # (`attn.*`) must NOT opt attention HC projections into quantization.
+    regex_mixed = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                r"re:.*(?:mlp_hyper_connection\.input_mix_weight_up$|attn.*)": (
+                    "nvfp4_w4a4"
+                ),
+            }
+        )
+    )
+    regex_mixed.packed_modules_mapping = packed
+    assert nvhc._hc_explicit_target_quant_config(regex_mixed, mlp_up) is regex_mixed
+    assert nvhc._hc_explicit_target_quant_config(regex_mixed, attn_up) is None
+    assert nvhc._hc_explicit_target_quant_config(regex_mixed, attn_down) is None
+
+    # Regex alternation combining explicit HC branch + non-matching specific
+    # layer (`self_attn.qkv_proj`) still opts in the named HC projection only.
+    regex_explicit = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                r"re:.*(?:attn_hyper_connection\.input_mix_weight_up$"
+                r"|self_attn\.qkv_proj$)": "nvfp4_w4a4",
+            }
+        )
+    )
+    regex_explicit.packed_modules_mapping = packed
+    assert (
+        nvhc._hc_explicit_target_quant_config(regex_explicit, attn_up) is regex_explicit
+    )
+    assert nvhc._hc_explicit_target_quant_config(regex_explicit, attn_down) is None
+    assert nvhc._hc_explicit_target_quant_config(regex_explicit, mlp_up) is None
+
 
 def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
     from vllm import platforms

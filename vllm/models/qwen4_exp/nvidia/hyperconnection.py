@@ -66,15 +66,29 @@ from .ops.hc import (
 # ---------------------------------------------------------------------------
 # Gated-residual variant
 # ---------------------------------------------------------------------------
+def _non_hc_probe_name(layer_name: str) -> str:
+    """Replace HC-specific identifiers with neutral tokens so we can check
+    whether a matching target pattern actually requires an HC identifier
+    (preventing regex alternations like `re:.*(?:mlp_hyper_connection...|attn.*)`
+    from opting in attention HC projections through a broad non-HC branch)."""
+    return (
+        layer_name.replace("hyper_connection", "zxzzz_zzzzzzzzzz")
+        .replace("input_mix_weight", "zxzzz_zzz_zzzzzz")
+        .replace("block_inject_weight", "zxzzz_zzzzzz_zzzzzz")
+        .replace("_input_mix_padding", "_zxzzz_zzz_zzzzzzz")
+    )
+
+
 def _hc_explicit_target_quant_config(
     quant_config: QuantizationConfig | None,
     layer_prefix: str,
 ) -> QuantizationConfig | None:
     """On CUDA SM110 (Jetson AGX Thor), opt an individual HyperConnection
     projection into quantization only when `quantization_config.targets`
-    matches `layer_prefix` (and all of its fused shards) via a pattern that
-    explicitly names `hyper_connection` or `input_mix_weight`. Non-Thor GPUs,
-    ROCm, broad patterns (e.g. `*attn*`), and checkpoint-level schemes keep
+    matches `layer_prefix` (and all of its fused shards) via a pattern whose
+    matching branch explicitly requires `hyper_connection` or
+    `input_mix_weight`. Non-Thor GPUs, ROCm, broad patterns (e.g. `*attn*` or
+    regex alternations with broad branches), and checkpoint-level schemes keep
     the projection in BF16."""
     if quant_config is None or not is_cuda_sm110():
         return None
@@ -86,22 +100,49 @@ def _hc_explicit_target_quant_config(
     if not targets:
         return None
     from vllm.model_executor.layers.quantization.utils.config_utils import (
-        find_matching_patterns,
+        is_equal_or_regex_match,
     )
 
-    fused_mapping = (
-        getattr(quant_config, "packed_modules_mapping", None)
-        or getattr(online_cfg, "packed_modules_mapping", None)
-        or {}
-    )
-    per_shard_matches = find_matching_patterns(
-        layer_prefix, targets, fused_mapping, use_fnmatch=True
-    )
-    if not per_shard_matches or any(len(m) == 0 for m in per_shard_matches):
-        return None
+    def _explicit_hc_match(name: str, pat: str) -> bool:
+        if "hyper_connection" not in pat and "input_mix_weight" not in pat:
+            return False
+        probe = _non_hc_probe_name(name)
+        return probe != name and not is_equal_or_regex_match(
+            probe, pat, use_fnmatch=True
+        )
+
+    target_patterns = list(targets)
+    direct_matches = [
+        pat
+        for pat in target_patterns
+        if is_equal_or_regex_match(layer_prefix, pat, use_fnmatch=True)
+    ]
+    if direct_matches:
+        matched_pairs = [(layer_prefix, direct_matches)]
+    else:
+        fused_mapping = (
+            getattr(quant_config, "packed_modules_mapping", None)
+            or getattr(online_cfg, "packed_modules_mapping", None)
+            or {}
+        )
+        proj_name = layer_prefix.split(".")[-1]
+        if proj_name not in fused_mapping:
+            return None
+        matched_pairs = []
+        for shard_proj_name in fused_mapping[proj_name]:
+            shard_name = layer_prefix.replace(proj_name, shard_proj_name)
+            shard_matches = [
+                pat
+                for pat in target_patterns
+                if is_equal_or_regex_match(shard_name, pat, use_fnmatch=True)
+            ]
+            if not shard_matches:
+                return None
+            matched_pairs.append((shard_name, shard_matches))
+
     if all(
-        all("hyper_connection" in pat or "input_mix_weight" in pat for pat in shard)
-        for shard in per_shard_matches
+        all(_explicit_hc_match(name, pat) for pat in matches)
+        for name, matches in matched_pairs
     ):
         return quant_config
     return None
