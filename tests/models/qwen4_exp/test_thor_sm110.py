@@ -1419,3 +1419,335 @@ def test_draft_early_exit_fixed_threshold_batch_invariant_sm110():
         assert bool(ee._continue.item()) is True, (
             f"Expected continue at batch_size={num_reqs} with survival=0.81"
         )
+
+
+def test_fly_entropy_triton_sm110_isolation(monkeypatch):
+    """Verify the fused Triton FLy top-k fast path is strictly gated to CUDA
+    SM110 and never runs on non-Thor CUDA GPUs or ROCm gfx110x."""
+    from vllm.v1.worker.gpu.spec_decode import fly as fly_mod
+
+    def _boom(*args, **kwargs):
+        raise AssertionError("SM110 FLy Triton path must not run off Thor")
+
+    monkeypatch.setattr(fly_mod, "_compute_fly_entropy_sm110_triton", _boom)
+
+    logits = torch.randn(4, 8192, dtype=torch.float32)
+    for is_cuda, cap in ((True, (9, 0)), (True, (10, 0)), (False, (11, 0))):
+        monkeypatch.setattr(
+            fly_mod,
+            "current_platform",
+            _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
+        )
+        out = fly_mod.compute_fly_entropy(logits, 3, from_logits=True)
+        assert out.shape == (4,)
+        assert torch.isfinite(out).all()
+
+
+def test_gated_residual_extract_fp8_per_channel_guards():
+    """Verify GatedResidual._extract_fp8_per_channel accepts only exact
+    OnlineFp8PerChannelLinearMethod layouts and fails closed otherwise."""
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import GatedResidual
+
+    K, N = 256, 512
+    w_nk = torch.zeros(N, K, dtype=torch.float8_e4m3fn)
+    w_kn = w_nk.t()  # (K, N) whose .t() is contiguous (N, K)
+    scale = torch.ones(N, 1, dtype=torch.float32)
+
+    good = SimpleNamespace(weight=w_kn, weight_scale=scale, bias=None)
+    res = GatedResidual._extract_fp8_per_channel(good, K, N, exact_n=True)
+    assert res is not None
+    assert res[0].shape == (N, K) and res[0].is_contiguous()
+    assert res[1].shape == (N,) and res[1].is_contiguous()
+
+    # Rejects bias, wrong dtype, per-tensor scale, non-contiguous w.t(), wrong N
+    with_bias = SimpleNamespace(weight=w_kn, weight_scale=scale, bias=torch.zeros(N))
+    assert GatedResidual._extract_fp8_per_channel(with_bias, K, N) is None
+
+    bf16_w = SimpleNamespace(
+        weight=torch.zeros(K, N, dtype=torch.bfloat16),
+        weight_scale=scale,
+        bias=None,
+    )
+    assert GatedResidual._extract_fp8_per_channel(bf16_w, K, N) is None
+
+    per_tensor = SimpleNamespace(
+        weight=w_kn, weight_scale=torch.ones(1, dtype=torch.float32), bias=None
+    )
+    assert GatedResidual._extract_fp8_per_channel(per_tensor, K, N) is None
+
+    noncontig_kn = torch.zeros(K, N, dtype=torch.float8_e4m3fn)  # .t() not contiguous
+    bad_layout = SimpleNamespace(weight=noncontig_kn, weight_scale=scale, bias=None)
+    assert GatedResidual._extract_fp8_per_channel(bad_layout, K, N) is None
+
+    # Padded N allowed when exact_n=False, rejected when exact_n=True
+    assert (
+        GatedResidual._extract_fp8_per_channel(good, K, N - 16, exact_n=False)
+        is not None
+    )
+    assert GatedResidual._extract_fp8_per_channel(good, K, N - 16, exact_n=True) is None
+
+
+@requires_thor
+def test_fuzz_fly_entropy_triton_sm110(monkeypatch):
+    """Live SM110 GPU fuzz: fused Triton FLy top-k entropy matches PyTorch
+    fallback across dtypes, vocab sizes, top_k, and degenerate logit rows."""
+    from vllm.v1.worker.gpu.spec_decode import fly as fly_mod
+
+    def _ref_fly_entropy(values: torch.Tensor, top_k: int) -> torch.Tensor:
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                fly_mod,
+                "current_platform",
+                _fake_platform(is_cuda=True, cap=(9, 0), is_rocm=False),
+            )
+            return fly_mod.compute_fly_entropy(values, top_k, from_logits=True)
+
+    torch.manual_seed(42)
+    for dtype in (torch.bfloat16, torch.float16, torch.float32):
+        for vocab_size in (8192, 65536, 248320):
+            for top_k in (2, 3, 5, 8):
+                logits = torch.randn(9, vocab_size, device="cuda", dtype=dtype) * 3.0
+                # Edge rows: NaN, all -inf, +inf, single finite, all equal, huge spread
+                logits[3, vocab_size // 3] = float("nan")
+                logits[4, :] = float("-inf")
+                logits[5, 17] = float("inf")
+                logits[6, :] = float("-inf")
+                logits[6, 42] = 2.5
+                logits[7, :] = 1.0
+                logits[8, :] = -1e4
+                logits[8, 0] = 1e4
+                logits[8, 1] = 1e4
+
+                got = fly_mod.compute_fly_entropy(logits, top_k, from_logits=True)
+                ref = _ref_fly_entropy(logits, top_k)
+                max_diff = (got - ref).abs().max().item()
+                assert max_diff < 1e-5, (
+                    f"FLy mismatch dtype={dtype} V={vocab_size} k={top_k}: "
+                    f"max_diff={max_diff}, got={got}, ref={ref}"
+                )
+                assert got[3].item() == 0.0
+                assert got[4].item() == 0.0
+                assert got[5].item() == 0.0
+                assert got[6].item() == 0.0
+                assert abs(got[7].item() - 1.0) < 1e-5
+
+    # Verify non-logit probabilities still use fallback cleanly
+    probs = torch.softmax(
+        torch.randn(4, 8192, device="cuda", dtype=torch.bfloat16), dim=-1
+    )
+    out_p = fly_mod.compute_fly_entropy(probs, 3, from_logits=False)
+    assert out_p.shape == (4,) and torch.isfinite(out_p).all()
+
+
+@requires_thor
+def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
+    """Live SM110 GPU fuzz for fused Triton FP8 HyperConnection kernels
+    (`hc_down_silu_fp8_triton` + `hc_up_gate_mix_fp8_triton`) across decode
+    W8A16, prefill W8A8, non-contiguous inputs, and full `GatedResidual`."""
+    import torch.nn.functional as F
+
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.quantization import QuantizationConfigArgs
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.quantization.online.base import (
+        OnlineQuantizationConfig,
+    )
+    from vllm.models.qwen4_exp.nvidia import hyperconnection as nvhc
+    from vllm.models.qwen4_exp.nvidia.hyperconnection import (
+        GatedResidual,
+        HyperConnectionConfig,
+    )
+    from vllm.models.qwen4_exp.nvidia.ops.cute_dsl.hc_down_silu import hc_down_silu
+    from vllm.models.qwen4_exp.nvidia.ops.hc import (
+        hc_down_silu_fp8_triton,
+        hc_up_gate_mix_fp8_triton,
+    )
+    from vllm.utils.torch_utils import set_default_torch_dtype
+
+    torch.manual_seed(123)
+    H, R, HC = 2048, 256, 4
+    w_down = torch.randn(272, HC * H, device="cuda", dtype=torch.bfloat16) * 0.02
+    w_down[260:].zero_()
+    wd_sc = (w_down.abs().amax(dim=1).float() / 448.0).clamp(min=1e-12)
+    wd_fp8 = (w_down.float() / wd_sc[:, None]).to(torch.float8_e4m3fn).contiguous()
+
+    w_up = torch.randn(HC * H, R, device="cuda", dtype=torch.bfloat16) * 0.02
+    wu_sc = (w_up.abs().amax(dim=1).float() / 448.0).clamp(min=1e-12)
+    wu_fp8 = (w_up.float() / wu_sc[:, None]).to(torch.float8_e4m3fn).contiguous()
+
+    # 1. Decode M=1..32: down+silu (with & without injection) and up+gate_mix (W8A16)
+    for M in (1, 5, 6, 7, 16, 32):
+        xn = torch.randn(M, HC * H, device="cuda", dtype=torch.bfloat16) * 0.5
+        ref_lr, ref_inj = hc_down_silu(xn, w_down, R, HC)
+        lr, inj = hc_down_silu_fp8_triton(xn, wd_fp8, wd_sc, R, HC, has_injection=True)
+        assert not torch.isnan(lr).any() and not torch.isnan(inj).any()
+        assert (
+            F.cosine_similarity(
+                lr.float().flatten(), ref_lr.float().flatten(), dim=0
+            ).item()
+            > 0.998
+        )
+        assert (
+            F.cosine_similarity(
+                inj.float().flatten(), ref_inj.float().flatten(), dim=0
+            ).item()
+            > 0.998
+        )
+        lr_noinj, inj_none = hc_down_silu_fp8_triton(
+            xn,
+            wd_fp8[:R].contiguous(),
+            wd_sc[:R].contiguous(),
+            R,
+            HC,
+            has_injection=False,
+        )
+        assert inj_none is None
+        assert (lr_noinj - lr).abs().max().item() <= 1e-5
+
+        u = hc_up_gate_mix_fp8_triton(lr, xn, wu_fp8, wu_sc, HC)
+        ref_gate = torch.sigmoid(lr.float() @ (wu_fp8.float() * wu_sc[:, None]).t())
+        ref_u = (
+            (ref_gate.view(M, HC, H) * xn.float().view(M, HC, H))
+            .mean(dim=1)
+            .to(torch.bfloat16)
+        )
+        assert not torch.isnan(u).any()
+        assert (
+            F.cosine_similarity(
+                u.float().flatten(), ref_u.float().flatten(), dim=0
+            ).item()
+            > 0.9999
+        )
+
+    # 2. M=0 empty tensor + Prefill W8A8 M=33, 64, 128, 257
+    #    (including non-contiguous lowrank)
+    u0 = hc_up_gate_mix_fp8_triton(
+        torch.empty(0, R, device="cuda", dtype=torch.bfloat16),
+        torch.empty(0, HC * H, device="cuda", dtype=torch.bfloat16),
+        wu_fp8,
+        wu_sc,
+        HC,
+    )
+    assert u0.shape == (0, H)
+
+    for M in (33, 64, 128, 257):
+        xn = torch.randn(M, HC * H, device="cuda", dtype=torch.bfloat16) * 0.5
+        lr_pad = torch.randn(M, R + 16, device="cuda", dtype=torch.bfloat16) * 0.5
+        lr = lr_pad[:, :R]  # non-contiguous outer stride
+        u = hc_up_gate_mix_fp8_triton(lr, xn, wu_fp8, wu_sc, HC)
+        ref_gate = torch.sigmoid(lr.float() @ (wu_fp8.float() * wu_sc[:, None]).t())
+        ref_u = (
+            (ref_gate.view(M, HC, H) * xn.float().view(M, HC, H))
+            .mean(dim=1)
+            .to(torch.bfloat16)
+        )
+        assert not torch.isnan(u).any()
+        assert (
+            F.cosine_similarity(
+                u.float().flatten(), ref_u.float().flatten(), dim=0
+            ).item()
+            > 0.9995
+        )
+
+    # 3. Full GatedResidual end-to-end with fp8_per_channel (use_combine=True & False)
+    vcfg = VllmConfig()
+    vcfg.model_config = SimpleNamespace(
+        dtype=torch.bfloat16, is_moe=False, quantization_config=None
+    )
+    hc_cfg = HyperConnectionConfig(
+        hc_count=4,
+        hidden_size=H,
+        params_dtype=torch.bfloat16,
+        hc_lowrank=R,
+        rms_norm_eps=1e-6,
+        hc_per_branch_norm=True,
+    )
+    calls = {"down": 0, "up": 0}
+    orig_down = nvhc.hc_down_silu_fp8_triton
+    orig_up = nvhc.hc_up_gate_mix_fp8_triton
+
+    def _track_down(*args, **kwargs):
+        calls["down"] += 1
+        return orig_down(*args, **kwargs)
+
+    def _track_up(*args, **kwargs):
+        calls["up"] += 1
+        return orig_up(*args, **kwargs)
+
+    monkeypatch.setattr(nvhc, "hc_down_silu_fp8_triton", _track_down)
+    monkeypatch.setattr(nvhc, "hc_up_gate_mix_fp8_triton", _track_up)
+
+    with set_current_vllm_config(vcfg), set_default_torch_dtype(torch.bfloat16):
+        _ensure_single_rank_tp()
+        with torch.device("cuda"):
+            qcfg_fp8 = OnlineQuantizationConfig(
+                QuantizationConfigArgs(
+                    targets={"*hyper_connection*": "fp8_per_channel"}
+                )
+            )
+            qcfg_fp8.packed_modules_mapping = {
+                "input_mix_weight_down_block_inject": [
+                    "input_mix_weight_down",
+                    "block_inject_weight",
+                    "_input_mix_padding",
+                ]
+            }
+            for use_combine in (True, False):
+                hc_ref = GatedResidual(
+                    hc_cfg,
+                    prefix="model.layers.0.attn_hyper_connection",
+                    quant_config=None,
+                    use_combine=use_combine,
+                )
+                hc_q = GatedResidual(
+                    hc_cfg,
+                    prefix="model.layers.0.attn_hyper_connection",
+                    quant_config=qcfg_fp8,
+                    use_combine=use_combine,
+                )
+                down_mod_ref = (
+                    hc_ref.input_mix_weight_down_block_inject
+                    if use_combine
+                    else hc_ref.input_mix_weight_down
+                )
+                down_mod_q = (
+                    hc_q.input_mix_weight_down_block_inject
+                    if use_combine
+                    else hc_q.input_mix_weight_down
+                )
+                assert not isinstance(down_mod_q.quant_method, UnquantizedLinearMethod)
+                assert not isinstance(
+                    hc_q.input_mix_weight_up.quant_method, UnquantizedLinearMethod
+                )
+                wd = w_down if use_combine else w_down[:R].contiguous()
+                down_mod_ref.weight.data.copy_(wd)
+                hc_ref.input_mix_weight_up.weight.data.copy_(w_up)
+                down_mod_q.weight = torch.nn.Parameter(wd.clone(), requires_grad=False)
+                hc_q.input_mix_weight_up.weight = torch.nn.Parameter(
+                    w_up.clone(), requires_grad=False
+                )
+                down_mod_q.quant_method.process_weights_after_loading(down_mod_q)
+                hc_q.input_mix_weight_up.quant_method.process_weights_after_loading(
+                    hc_q.input_mix_weight_up
+                )
+                for M in (6, 64):
+                    h = torch.randn(M, HC * H, dtype=torch.bfloat16)
+                    _, bi_ref, inj_ref = hc_ref.mix(h)
+                    _, bi_q, inj_q = hc_q.mix(h)
+                    cos_bi = F.cosine_similarity(
+                        bi_ref.float().reshape(-1), bi_q.float().reshape(-1), dim=0
+                    ).item()
+                    assert cos_bi > 0.998, (
+                        f"use_combine={use_combine} M={M}: cos_bi={cos_bi}"
+                    )
+                    if use_combine:
+                        cos_inj = F.cosine_similarity(
+                            inj_ref.float().reshape(-1),
+                            inj_q.float().reshape(-1),
+                            dim=0,
+                        ).item()
+                        assert cos_inj > 0.998, f"M={M}: cos_inj={cos_inj}"
+                    else:
+                        assert inj_q is None
+    assert calls["down"] == 2  # M=6 for use_combine=True & False (M=64 uses CutlassFp8)
+    assert calls["up"] == 4  # M=6 (W8A16) & M=64 (W8A8) for both use_combine modes
