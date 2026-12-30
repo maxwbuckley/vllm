@@ -348,8 +348,7 @@ def build_draft_vocab_indices(
     """
     if draft_vocab_size <= 0 or draft_vocab_size > org_vocab_size:
         raise ValueError(
-            f"draft_vocab_size ({draft_vocab_size}) must be in "
-            f"(0, {org_vocab_size}]."
+            f"draft_vocab_size ({draft_vocab_size}) must be in (0, {org_vocab_size}]."
         )
     specials = sorted(
         {int(tid) for tid in special_token_ids if 0 <= int(tid) < org_vocab_size}
@@ -472,9 +471,7 @@ def _quantize_copy(
     if sliced is not None:
         return sliced
     already_sliced = False
-    dequant = _dequantize_fp8_per_channel_lm_head(
-        lm_head, vocab_indices=vocab_indices
-    )
+    dequant = _dequantize_fp8_per_channel_lm_head(lm_head, vocab_indices=vocab_indices)
     if dequant is not None:
         src_weight, dtype = dequant
         already_sliced = vocab_indices is not None
@@ -574,8 +571,7 @@ def quantized_lm_head_copy(
     get_layerwise_info(head).reset()
     _SOURCES[head] = (lm_head, quantization, vocab_indices)
     logger.info(
-        "Created draft lm_head copy (%d x %d per rank, quant=%s, trimmed=%s) "
-        "with %s.",
+        "Created draft lm_head copy (%d x %d per rank, quant=%s, trimmed=%s) with %s.",
         head.output_size_per_partition,
         head.input_size_per_partition,
         quantization,

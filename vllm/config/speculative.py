@@ -690,7 +690,7 @@ class SpeculativeConfig:
     (CUDA SM110 / Jetson AGX Thor only). When set, the drafter stops extending
     the draft sequence on the GPU as soon as the batch-mean predicted
     acceptance probability for the next position falls below this threshold.
-    Requires `draft_early_exit=True` and is ignored when
+    Requires `draft_early_exit=True` and cannot be combined with
     `enable_adaptive_verification=True`."""
 
     prefill_context_kv_only: bool = False
@@ -1683,8 +1683,7 @@ class SpeculativeConfig:
                 )
             if self.draft_sample_method != "greedy":
                 raise ValueError(
-                    "draft_lm_head_vocab_size requires "
-                    "draft_sample_method='greedy'."
+                    "draft_lm_head_vocab_size requires draft_sample_method='greedy'."
                 )
             if self.use_local_argmax_reduction:
                 raise ValueError(
@@ -1698,8 +1697,7 @@ class SpeculativeConfig:
                 )
             parallel_config = self.target_parallel_config
             if (
-                parallel_config is not None
-                and parallel_config.tensor_parallel_size > 1
+                parallel_config is not None and parallel_config.tensor_parallel_size > 1
             ) or (self.draft_tensor_parallel_size or 1) > 1:
                 raise ValueError(
                     "draft_lm_head_vocab_size currently requires "
@@ -1720,6 +1718,11 @@ class SpeculativeConfig:
             if not self.draft_early_exit:
                 raise ValueError(
                     "draft_early_exit_threshold requires draft_early_exit=True."
+                )
+            if self.enable_adaptive_verification:
+                raise ValueError(
+                    "draft_early_exit_threshold cannot be combined with "
+                    "enable_adaptive_verification=True."
                 )
             if not (0.0 < self.draft_early_exit_threshold < 1.0):
                 raise ValueError(

@@ -162,8 +162,7 @@ def _make_draft_vllm_config(
             m in ("mtp*", "mtp.*", "*mtp*", "model.mtp*") for m in exclude_mods
         )
         has_serialized_mtp = any(
-            k == "mtp" or k.startswith("mtp.") or ".mtp." in k
-            for k in quantized_layers
+            k == "mtp" or k.startswith("mtp.") or ".mtp." in k for k in quantized_layers
         )
         if whole_mtp_excluded and not has_serialized_mtp:
             base_args = deepcopy(_ONLINE_SHORTHANDS[speculative_config.quantization])

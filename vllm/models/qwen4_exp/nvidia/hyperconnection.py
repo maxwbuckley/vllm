@@ -68,11 +68,14 @@ from .ops.hc import (
 # ---------------------------------------------------------------------------
 def _hc_explicit_target_quant_config(
     quant_config: QuantizationConfig | None,
+    layer_prefix: str,
 ) -> QuantizationConfig | None:
-    """On CUDA SM110 (Jetson AGX Thor), allow explicit
-    `quantization_config.targets` naming `hyper_connection` or
-    `input_mix_weight` to quantize HyperConnection projections. Non-Thor GPUs,
-    ROCm, and broad/checkpoint quantization schemes keep HC in BF16."""
+    """On CUDA SM110 (Jetson AGX Thor), opt an individual HyperConnection
+    projection into quantization only when `quantization_config.targets`
+    matches `layer_prefix` (and all of its fused shards) via a pattern that
+    explicitly names `hyper_connection` or `input_mix_weight`. Non-Thor GPUs,
+    ROCm, broad patterns (e.g. `*attn*`), and checkpoint-level schemes keep
+    the projection in BF16."""
     if quant_config is None or not is_cuda_sm110():
         return None
     online_cfg = getattr(quant_config, "online_quantization_config", None)
@@ -82,7 +85,24 @@ def _hc_explicit_target_quant_config(
     targets = getattr(args, "targets", None)
     if not targets:
         return None
-    if any("hyper_connection" in pat or "input_mix_weight" in pat for pat in targets):
+    from vllm.model_executor.layers.quantization.utils.config_utils import (
+        find_matching_patterns,
+    )
+
+    fused_mapping = (
+        getattr(quant_config, "packed_modules_mapping", None)
+        or getattr(online_cfg, "packed_modules_mapping", None)
+        or {}
+    )
+    per_shard_matches = find_matching_patterns(
+        layer_prefix, targets, fused_mapping, use_fnmatch=True
+    )
+    if not per_shard_matches or any(len(m) == 0 for m in per_shard_matches):
+        return None
+    if all(
+        all("hyper_connection" in pat or "input_mix_weight" in pat for pat in shard)
+        for shard in per_shard_matches
+    ):
         return quant_config
     return None
 
@@ -133,17 +153,19 @@ class GatedResidual(nn.Module):
         # -- vLLM Linear weights --------------------------------------------
         # The merged skinny-GEMM shape is physically padded to 16 rows to ensure
         # good alignment and performant implementation chosen by CuBLAS heuristics.
-        hc_quant_config = _hc_explicit_target_quant_config(quant_config)
         self.pad_size = (-(self.hc_lowrank + self.hc_count)) % 16 if use_combine else 0
         if use_combine:
+            down_prefix = maybe_prefix(prefix, "input_mix_weight_down_block_inject")
             self.input_mix_weight_down_block_inject = MergedColumnParallelLinear(
                 self.hyper_hidden_size,
                 [self.hc_lowrank, self.hc_count],
                 padding_size=self.pad_size,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=hc_quant_config,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down_block_inject"),
+                quant_config=_hc_explicit_target_quant_config(
+                    quant_config, down_prefix
+                ),
+                prefix=down_prefix,
                 return_bias=False,
                 disable_tp=True,
             )
@@ -177,22 +199,26 @@ class GatedResidual(nn.Module):
             self._use_hc_down_silu = False
             self._use_hc_down_silu_sm100 = False
             self._use_hc_down_silu_triton = False
+            down_prefix = maybe_prefix(prefix, "input_mix_weight_down")
             self.input_mix_weight_down = ReplicatedLinear(
                 self.hyper_hidden_size,
                 self.hc_lowrank,
                 bias=False,
                 params_dtype=config.params_dtype,
-                quant_config=hc_quant_config,
-                prefix=maybe_prefix(prefix, "input_mix_weight_down"),
+                quant_config=_hc_explicit_target_quant_config(
+                    quant_config, down_prefix
+                ),
+                prefix=down_prefix,
                 return_bias=False,
             )
+        up_prefix = maybe_prefix(prefix, "input_mix_weight_up")
         self.input_mix_weight_up = ReplicatedLinear(
             self.hc_lowrank,
             self.hyper_hidden_size,
             bias=False,
             params_dtype=config.params_dtype,
-            quant_config=hc_quant_config,
-            prefix=maybe_prefix(prefix, "input_mix_weight_up"),
+            quant_config=_hc_explicit_target_quant_config(quant_config, up_prefix),
+            prefix=up_prefix,
             return_bias=False,
         )
         up_unquantized = isinstance(

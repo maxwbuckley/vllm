@@ -4,9 +4,9 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
-import dataclasses
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -190,9 +190,7 @@ def test_mtp_override_strictly_noop_on_non_thor_gpus(monkeypatch, cap):
         quantized_layers={},
         get_name=lambda: "modelopt_mixed",
     )
-    monkeypatch.setattr(
-        mtp, "current_platform", _fake_platform(is_cuda=True, cap=cap)
-    )
+    monkeypatch.setattr(mtp, "current_platform", _fake_platform(is_cuda=True, cap=cap))
     monkeypatch.setattr(mtp, "get_draft_quant_config", lambda vc: fake_ckpt_qc)
     monkeypatch.setattr(mtp, "configure_quant_config", lambda qc, cls: None)
 
@@ -319,8 +317,7 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
         _fake_platform(is_cuda=False, cap=(11, 0), is_rocm=True),
     )
     assert (
-        onvfp4.Nvfp4OnlineMoEMethod.default_activation_quant_key()
-        == kNvfp4DynamicToken
+        onvfp4.Nvfp4OnlineMoEMethod.default_activation_quant_key() == kNvfp4DynamicToken
     )
     method_rocm = onvfp4.Nvfp4OnlineMoEMethod(moe=SimpleNamespace())
     assert seen_calls == [kNvfp4DynamicToken]
@@ -333,6 +330,8 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
     from vllm.model_executor.layers.quantization import modelopt
     from vllm.model_executor.layers.quantization.online import (
         base as obase,
+    )
+    from vllm.model_executor.layers.quantization.online import (
         loading as oloading,
     )
 
@@ -387,9 +386,7 @@ def test_online_nvfp4_moe_sm110_and_rocm_gfx1100_isolation(monkeypatch):
 def test_fa4_fp8_kv_gate_sm110_and_non_thor(monkeypatch):
     from vllm.v1.attention.backends import fa_utils
 
-    monkeypatch.setattr(
-        fa_utils, "get_flash_attn_version", lambda **kw: 4
-    )
+    monkeypatch.setattr(fa_utils, "get_flash_attn_version", lambda **kw: 4)
 
     monkeypatch.setattr(
         fa_utils, "current_platform", _fake_platform(is_cuda=True, cap=(11, 0))
@@ -482,8 +479,7 @@ def test_fuzz_hc_kernels_sm110():
     for m in (1, 2, 4, 6, 8, 16):
         xn = torch.randn(m, hd, device="cuda", dtype=torch.bfloat16) * 0.5
         w_down = (
-            torch.randn(rank + hc_count, hd, device="cuda", dtype=torch.bfloat16)
-            * 0.02
+            torch.randn(rank + hc_count, hd, device="cuda", dtype=torch.bfloat16) * 0.02
         )
         lr, inj = hc_down_silu(xn, w_down, rank, hc_count)
         full = F.linear(xn, w_down)
@@ -612,15 +608,9 @@ def test_fuzz_fa4_fp8_sm110():
         (1024, 128, (1.25, 0.50, 1.80)),
         (512, 256, (0.60, 0.80, 1.15)),
     ):
-        q = (torch.randn(1, seqlen, 8, d, device="cuda") * 0.5).to(
-            torch.float8_e4m3fn
-        )
-        k = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(
-            torch.float8_e4m3fn
-        )
-        v = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(
-            torch.float8_e4m3fn
-        )
+        q = (torch.randn(1, seqlen, 8, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        k = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
+        v = (torch.randn(1, seqlen, 2, d, device="cuda") * 0.5).to(torch.float8_e4m3fn)
         q_descale = torch.full((1, 2), dq, device="cuda", dtype=torch.float32)
         k_descale = torch.full((1, 2), dk, device="cuda", dtype=torch.float32)
         v_descale = torch.full((1, 2), dv, device="cuda", dtype=torch.float32)
@@ -643,9 +633,7 @@ def test_fuzz_fa4_fp8_sm110():
         qf = (q.float() * dq).transpose(1, 2)
         kf = (k.float() * dk).transpose(1, 2).repeat_interleave(4, dim=1)
         vf = (v.float() * dv).transpose(1, 2).repeat_interleave(4, dim=1)
-        ref = F.scaled_dot_product_attention(qf, kf, vf, is_causal=True).transpose(
-            1, 2
-        )
+        ref = F.scaled_dot_product_attention(qf, kf, vf, is_causal=True).transpose(1, 2)
         _assert_numerics(
             out,
             ref,
@@ -702,9 +690,7 @@ def test_nvfp4_w4a4_shorthand_and_cutlass_gate(monkeypatch):
     assert draft_args.draft_lm_head.weight == kNvfp4Static
     assert draft_args.draft_lm_head.activation == kNvfp4Dynamic
 
-    monkeypatch.setattr(
-        onvfp4.OnlineLinearBase, "__init__", lambda self: None
-    )
+    monkeypatch.setattr(onvfp4.OnlineLinearBase, "__init__", lambda self: None)
 
     # Non-Thor CUDA (SM100, SM120) and ROCm gfx1100 must reject nvfp4_w4a4
     monkeypatch.setattr(onvfp4, "cutlass_fp4_supported", lambda: True)
@@ -715,9 +701,7 @@ def test_nvfp4_w4a4_shorthand_and_cutlass_gate(monkeypatch):
             _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
         )
         with pytest.raises(ValueError, match="SM110"):
-            onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(
-                activation_quant_key=kNvfp4Dynamic
-            )
+            onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(activation_quant_key=kNvfp4Dynamic)
 
     # SM110 without CUTLASS FP4 kernels also rejects nvfp4_w4a4
     monkeypatch.setattr(
@@ -727,9 +711,7 @@ def test_nvfp4_w4a4_shorthand_and_cutlass_gate(monkeypatch):
     )
     monkeypatch.setattr(onvfp4, "cutlass_fp4_supported", lambda: False)
     with pytest.raises(ValueError, match="CUTLASS FP4"):
-        onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(
-            activation_quant_key=kNvfp4Dynamic
-        )
+        onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(activation_quant_key=kNvfp4Dynamic)
     # Weight-only path stays unaffected when CUTLASS FP4 is unavailable
     wo = onvfp4.Nvfp4WeightOnlyOnlineLinearMethod(activation_quant_key=None)
     assert wo.activation_quant_key is None
@@ -777,9 +759,7 @@ def test_mtp_sm110_dense_linear_quantization_uses_w4a4_when_supported(
         mtp, "current_platform", _fake_platform(is_cuda=True, cap=(11, 0))
     )
     monkeypatch.setattr(nvfp4_utils, "cutlass_fp4_supported", lambda: True)
-    out_w4a4 = mtp._make_draft_vllm_config(
-        vc, mtp_start_layer_idx=40, num_mtp_layers=1
-    )
+    out_w4a4 = mtp._make_draft_vllm_config(vc, mtp_start_layer_idx=40, num_mtp_layers=1)
     assert isinstance(out_w4a4.quant_config, OnlineQuantizationConfig)
     assert out_w4a4.quant_config.args.linear is not None
     assert out_w4a4.quant_config.args.linear.weight == kNvfp4Static
@@ -787,9 +767,7 @@ def test_mtp_sm110_dense_linear_quantization_uses_w4a4_when_supported(
 
     # Fallback when CUTLASS FP4 is unavailable -> nvfp4_weight_only
     monkeypatch.setattr(nvfp4_utils, "cutlass_fp4_supported", lambda: False)
-    out_wo = mtp._make_draft_vllm_config(
-        vc, mtp_start_layer_idx=40, num_mtp_layers=1
-    )
+    out_wo = mtp._make_draft_vllm_config(vc, mtp_start_layer_idx=40, num_mtp_layers=1)
     assert isinstance(out_wo.quant_config, OnlineQuantizationConfig)
     assert out_wo.quant_config.args.linear is not None
     assert out_wo.quant_config.args.linear.activation is None
@@ -800,9 +778,7 @@ def test_mtp_sm110_dense_linear_quantization_uses_w4a4_when_supported(
         "current_platform",
         _fake_platform(is_cuda=False, cap=(11, 0), is_rocm=True),
     )
-    out_rocm = mtp._make_draft_vllm_config(
-        vc, mtp_start_layer_idx=40, num_mtp_layers=1
-    )
+    out_rocm = mtp._make_draft_vllm_config(vc, mtp_start_layer_idx=40, num_mtp_layers=1)
     assert out_rocm.quant_config is whole_excl_qc
 
 
@@ -862,12 +838,27 @@ def test_hc_explicit_target_quant_config_opt_in_isolation(monkeypatch):
     from vllm.models.qwen4_exp.nvidia import hyperconnection as nvhc
     from vllm.models.qwen4_exp.nvidia.ops import hc as hc_ops
 
+    attn_up = "model.layers.0.attn_hyper_connection.input_mix_weight_up"
+    attn_down = (
+        "model.layers.0.attn_hyper_connection.input_mix_weight_down_block_inject"
+    )
+    mlp_up = "model.layers.0.mlp_hyper_connection.input_mix_weight_up"
+    packed = {
+        "input_mix_weight_down_block_inject": [
+            "input_mix_weight_down",
+            "block_inject_weight",
+            "_input_mix_padding",
+        ]
+    }
+
     hc_targets = OnlineQuantizationConfig(
         QuantizationConfigArgs(targets={"*hyper_connection*": "nvfp4_w4a4"})
     )
+    hc_targets.packed_modules_mapping = packed
     up_targets = OnlineQuantizationConfig(
         QuantizationConfigArgs(targets={"*input_mix_weight_up*": "nvfp4_w4a4"})
     )
+    up_targets.packed_modules_mapping = packed
 
     # On non-Thor CUDA and ROCm gfx1100, always returns None
     for is_cuda, cap in ((True, (9, 0)), (True, (10, 0)), (False, (11, 0))):
@@ -876,29 +867,44 @@ def test_hc_explicit_target_quant_config_opt_in_isolation(monkeypatch):
             "current_platform",
             _fake_platform(is_cuda=is_cuda, cap=cap, is_rocm=not is_cuda),
         )
-        assert nvhc._hc_explicit_target_quant_config(hc_targets) is None
-        assert nvhc._hc_explicit_target_quant_config(up_targets) is None
+        assert nvhc._hc_explicit_target_quant_config(hc_targets, attn_up) is None
+        assert nvhc._hc_explicit_target_quant_config(up_targets, attn_up) is None
 
-    # On CUDA SM110, still strictly opt-in via explicit HC target patterns
+    # On CUDA SM110, strictly opt-in per projection via explicit HC patterns
     monkeypatch.setattr(
         hc_ops,
         "current_platform",
         _fake_platform(is_cuda=True, cap=(11, 0), is_rocm=False),
     )
-    assert nvhc._hc_explicit_target_quant_config(None) is None
+    assert nvhc._hc_explicit_target_quant_config(None, attn_up) is None
 
-    broad = OnlineQuantizationConfig(
-        QuantizationConfigArgs(linear="nvfp4_w4a4")
-    )
-    assert nvhc._hc_explicit_target_quant_config(broad) is None
+    broad = OnlineQuantizationConfig(QuantizationConfigArgs(linear="nvfp4_w4a4"))
+    assert nvhc._hc_explicit_target_quant_config(broad, attn_up) is None
 
     other_targets = OnlineQuantizationConfig(
         QuantizationConfigArgs(targets={"*self_attn*": "nvfp4_w4a4"})
     )
-    assert nvhc._hc_explicit_target_quant_config(other_targets) is None
+    assert nvhc._hc_explicit_target_quant_config(other_targets, attn_up) is None
 
-    assert nvhc._hc_explicit_target_quant_config(hc_targets) is hc_targets
-    assert nvhc._hc_explicit_target_quant_config(up_targets) is up_targets
+    assert nvhc._hc_explicit_target_quant_config(hc_targets, attn_up) is hc_targets
+    assert nvhc._hc_explicit_target_quant_config(hc_targets, attn_down) is hc_targets
+    assert nvhc._hc_explicit_target_quant_config(up_targets, attn_up) is up_targets
+    assert nvhc._hc_explicit_target_quant_config(up_targets, attn_down) is None
+
+    # Mixed narrow HC target + broad non-HC pattern (*attn*) must NOT opt
+    # attn_hyper_connection projections into quantization.
+    mixed_targets = OnlineQuantizationConfig(
+        QuantizationConfigArgs(
+            targets={
+                "*mlp_hyper_connection.input_mix_weight_up": "nvfp4_w4a4",
+                "*attn*": "fp8_per_channel",
+            }
+        )
+    )
+    mixed_targets.packed_modules_mapping = packed
+    assert nvhc._hc_explicit_target_quant_config(mixed_targets, mlp_up) is mixed_targets
+    assert nvhc._hc_explicit_target_quant_config(mixed_targets, attn_up) is None
+    assert nvhc._hc_explicit_target_quant_config(mixed_targets, attn_down) is None
 
 
 def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
@@ -922,17 +928,10 @@ def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
     # Speculator-level option exclusions
     assert "draft_lm_head_vocab_size" in MTPSpeculatorConfig.supported_options
     assert "draft_lm_head_vocab_size" in EagleSpeculatorConfig.supported_options
+    assert "draft_lm_head_vocab_size" not in Eagle3SpeculatorConfig.supported_options
+    assert "draft_lm_head_vocab_size" not in Gemma4MTPSpeculatorConfig.supported_options
     assert (
-        "draft_lm_head_vocab_size"
-        not in Eagle3SpeculatorConfig.supported_options
-    )
-    assert (
-        "draft_lm_head_vocab_size"
-        not in Gemma4MTPSpeculatorConfig.supported_options
-    )
-    assert (
-        "draft_early_exit_threshold"
-        not in Gemma4MTPSpeculatorConfig.supported_options
+        "draft_early_exit_threshold" not in Gemma4MTPSpeculatorConfig.supported_options
     )
     assert (
         "draft_lm_head_vocab_size"
@@ -1009,18 +1008,14 @@ def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
     # Valid SM110 configurations succeed and compile_factors() ignores both fields
     c_base = _run_validate()
     c_trim = _run_validate(draft_lm_head_vocab_size=65536)
-    c_exit = _run_validate(
-        draft_early_exit=True, draft_early_exit_threshold=0.5
-    )
+    c_exit = _run_validate(draft_early_exit=True, draft_early_exit_threshold=0.5)
     assert c_base.compile_factors() == c_trim.compile_factors()
     assert c_base.compile_factors() == c_exit.compile_factors()
 
     # Non-Thor CUDA & ROCm gfx1100 reject both options
     for is_cuda, cap in ((True, (10, 0)), (True, (12, 0)), (False, (11, 0))):
         with pytest.raises(ValueError, match="SM110"):
-            _run_validate(
-                is_cuda=is_cuda, cap=cap, draft_lm_head_vocab_size=65536
-            )
+            _run_validate(is_cuda=is_cuda, cap=cap, draft_lm_head_vocab_size=65536)
         with pytest.raises(ValueError, match="SM110"):
             _run_validate(
                 is_cuda=is_cuda,
@@ -1038,13 +1033,9 @@ def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
             draft_lm_head_vocab_size=65536, draft_sample_method="probabilistic"
         )
     with pytest.raises(ValueError, match="use_local_argmax_reduction"):
-        _run_validate(
-            draft_lm_head_vocab_size=65536, use_local_argmax_reduction=True
-        )
+        _run_validate(draft_lm_head_vocab_size=65536, use_local_argmax_reduction=True)
     with pytest.raises(ValueError, match="target_lm_head_quantization"):
-        _run_validate(
-            draft_lm_head_vocab_size=65536, target_lm_head_quantization="fp8"
-        )
+        _run_validate(draft_lm_head_vocab_size=65536, target_lm_head_quantization="fp8")
     with pytest.raises(ValueError, match="tensor_parallel_size == 1"):
         _run_validate(draft_lm_head_vocab_size=65536, tp=2)
     with pytest.raises(ValueError, match="tensor_parallel_size == 1"):
@@ -1053,15 +1044,17 @@ def test_draft_vocab_and_early_exit_spec_config_validation(monkeypatch):
     # Invalid draft_early_exit_threshold / early_exit cases
     with pytest.raises(ValueError, match="draft_early_exit=True"):
         _run_validate(draft_early_exit=False, draft_early_exit_threshold=0.5)
+    with pytest.raises(ValueError, match="enable_adaptive_verification"):
+        _run_validate(
+            draft_early_exit=True,
+            draft_early_exit_threshold=0.6,
+            enable_adaptive_verification=True,
+        )
     for bad_th in (0.0, 1.0, -0.1, 1.5, float("nan")):
         with pytest.raises(ValueError, match="between 0 and 1"):
-            _run_validate(
-                draft_early_exit=True, draft_early_exit_threshold=bad_th
-            )
+            _run_validate(draft_early_exit=True, draft_early_exit_threshold=bad_th)
     with pytest.raises(ValueError, match="pipeline parallelism"):
-        _run_validate(
-            draft_early_exit=True, draft_early_exit_threshold=0.5, pp=2
-        )
+        _run_validate(draft_early_exit=True, draft_early_exit_threshold=0.5, pp=2)
 
 
 @requires_thor
@@ -1074,9 +1067,7 @@ def test_sample_draft_remaps_trimmed_vocab_ids():
     spec.use_draft_logits = False
     spec.use_local_argmax_reduction = False
     spec.acceptance_estimator = None
-    d2t = torch.tensor(
-        [10, 200, 248044, 248076], dtype=torch.int64, device=device
-    )
+    d2t = torch.tensor([10, 200, 248044, 248076], dtype=torch.int64, device=device)
     spec.model = SimpleNamespace(draft_to_target_token_ids=d2t)
     logits = torch.tensor(
         [
@@ -1108,9 +1099,7 @@ def _ensure_single_rank_tp():
     )
 
     if parallel_state._TP is None:
-        init_distributed_environment(
-            1, 0, "tcp://127.0.0.1:29561", 0, "nccl"
-        )
+        init_distributed_environment(1, 0, "tcp://127.0.0.1:29561", 0, "nccl")
         ensure_model_parallel_initialized(1, 1)
 
 
@@ -1130,9 +1119,7 @@ def test_fuzz_nvfp4_w4a4_linear_and_noncontiguous_sm110():
     vcfg.model_config = SimpleNamespace(
         dtype=torch.bfloat16, is_moe=False, quantization_config=None
     )
-    qcfg = OnlineQuantizationConfig(
-        QuantizationConfigArgs(linear="nvfp4_w4a4")
-    )
+    qcfg = OnlineQuantizationConfig(QuantizationConfigArgs(linear="nvfp4_w4a4"))
     shapes = [
         (2048, 12288),
         (4096, 2048),
@@ -1168,9 +1155,7 @@ def test_fuzz_nvfp4_w4a4_linear_and_noncontiguous_sm110():
                 cos_s = F.cosine_similarity(
                     y_s.float().reshape(-1), ref_s.float().reshape(-1), dim=0
                 ).item()
-                assert cos_s >= 0.985, (
-                    f"nvfp4_w4a4 strided ({k},{n}) cos={cos_s}"
-                )
+                assert cos_s >= 0.985, f"nvfp4_w4a4 strided ({k},{n}) cos={cos_s}"
 
 
 @requires_thor
@@ -1240,9 +1225,7 @@ def test_fuzz_lm_head_trim_slice_and_refresh_sm110():
 
             # 2. Target fp8_per_channel lm_head -> dequantized trimmed nvfp4_w4a4
             qcfg_fp8 = OnlineQuantizationConfig(
-                QuantizationConfigArgs(
-                    targets={"re:.*lm_head$": "fp8_per_channel"}
-                )
+                QuantizationConfigArgs(targets={"re:.*lm_head$": "fp8_per_channel"})
             )
             lm_fp8 = ParallelLMHead(
                 v_full,
@@ -1253,9 +1236,7 @@ def test_fuzz_lm_head_trim_slice_and_refresh_sm110():
                 quant_config=qcfg_fp8,
             )
             w_bf16 = torch.randn(v_full, k, dtype=torch.bfloat16) * 0.05
-            lm_fp8.weight = torch.nn.Parameter(
-                w_bf16.clone(), requires_grad=False
-            )
+            lm_fp8.weight = torch.nn.Parameter(w_bf16.clone(), requires_grad=False)
             lm_fp8.quant_method.process_weights_after_loading(lm_fp8)
             draft_from_fp8 = quantized_lm_head_copy(
                 lm_fp8, w4a4_spec, vocab_indices=idx
@@ -1313,9 +1294,7 @@ def test_fuzz_gated_residual_opt_in_nvfp4_w4a4_sm110():
             )
 
             qcfg_hc = OnlineQuantizationConfig(
-                QuantizationConfigArgs(
-                    targets={"*hyper_connection*": "nvfp4_w4a4"}
-                )
+                QuantizationConfigArgs(targets={"*hyper_connection*": "nvfp4_w4a4"})
             )
             qcfg_hc.packed_modules_mapping = {
                 "input_mix_weight_down_block_inject": [
@@ -1387,17 +1366,13 @@ def test_draft_early_exit_fixed_threshold_batch_invariant_sm110():
         idx_mapping = torch.arange(num_reqs, dtype=torch.int32, device=device)
         step = torch.tensor(1, dtype=torch.int32, device=device)
 
-        conf_low = torch.full(
-            (num_reqs, 5), 0.5, dtype=torch.float32, device=device
-        )
+        conf_low = torch.full((num_reqs, 5), 0.5, dtype=torch.float32, device=device)
         ee._decide(step, conf_low, idx_mapping, num_reqs, 5, advance=False)
         assert bool(ee._continue.item()) is False, (
             f"Expected early stop at batch_size={num_reqs} with survival=0.25"
         )
 
-        conf_high = torch.full(
-            (num_reqs, 5), 0.9, dtype=torch.float32, device=device
-        )
+        conf_high = torch.full((num_reqs, 5), 0.9, dtype=torch.float32, device=device)
         ee._decide(step, conf_high, idx_mapping, num_reqs, 5, advance=False)
         assert bool(ee._continue.item()) is True, (
             f"Expected continue at batch_size={num_reqs} with survival=0.81"
