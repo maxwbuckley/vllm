@@ -69,10 +69,11 @@ from .ops.hc import (
 def _hc_explicit_target_quant_config(
     quant_config: QuantizationConfig | None,
 ) -> QuantizationConfig | None:
-    """Only opt HyperConnection projections into quantization when
-    `quantization_config.targets` explicitly names `hyper_connection` or
-    `input_mix_weight`. Broad or checkpoint-level schemes keep HC in BF16."""
-    if quant_config is None:
+    """On CUDA SM110 (Jetson AGX Thor), allow explicit
+    `quantization_config.targets` naming `hyper_connection` or
+    `input_mix_weight` to quantize HyperConnection projections. Non-Thor GPUs,
+    ROCm, and broad/checkpoint quantization schemes keep HC in BF16."""
+    if quant_config is None or not is_cuda_sm110():
         return None
     online_cfg = getattr(quant_config, "online_quantization_config", None)
     if online_cfg is None and hasattr(quant_config, "args"):

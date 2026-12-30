@@ -904,7 +904,7 @@ class Qwen4ExpForCausalLM(
         )
         self.set_moe_parameters(self.model.layers)
         enable_qwen4_exp_low_latency_gemm(self, self.model_config.dtype)
-        if self.model_config.dtype == torch.bfloat16 and any(
+        has_bf16_hc_down = any(
             getattr(
                 getattr(layer, "attn_hyper_connection", None),
                 "_use_hc_down_silu",
@@ -916,6 +916,13 @@ class Qwen4ExpForCausalLM(
                 False,
             )
             for layer in self.model.layers
+        )
+        has_mtp_bf16_hc = (
+            vllm_config.speculative_config is not None
+            and getattr(vllm_config.speculative_config, "method", None) == "mtp"
+        )
+        if self.model_config.dtype == torch.bfloat16 and (
+            has_bf16_hc_down or has_mtp_bf16_hc
         ):
             # Precompile the fused HC down+SiLU kernels for every CUDA-graph
             # capture size in the fused dispatch range, so no CuTe-DSL JIT

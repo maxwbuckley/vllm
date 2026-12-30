@@ -8,6 +8,7 @@ import torch.nn as nn
 
 from vllm.config import VllmConfig, replace
 from vllm.config.quantization import QuantSpec
+from vllm.logger import init_logger
 from vllm.lora.layers.base import BaseLayerWithLoRA
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.quantization.online.lm_head import (
@@ -18,6 +19,8 @@ from vllm.model_executor.model_loader import get_model
 from vllm.model_executor.model_loader.utils import get_draft_load_config
 from vllm.model_executor.models.utils import PPMissingLayer, resolve_lm_head
 from vllm.utils.mem_utils import device_memory_info
+
+logger = init_logger(__name__)
 
 
 def _should_share(eagle: nn.Module, flag: str, draft, target) -> bool:
@@ -62,14 +65,38 @@ def _load_special_token_ids(model_config) -> list[int]:
         model_config, "model", None
     )
     if model_path:
-        tc_path = Path(model_path) / "tokenizer_config.json"
-        if tc_path.is_file():
+        tc_path: Path | None = Path(model_path) / "tokenizer_config.json"
+        if not tc_path.is_file():
+            tc_path = None
+            try:
+                from transformers.utils.hub import cached_file
+
+                resolved = cached_file(
+                    str(model_path),
+                    "tokenizer_config.json",
+                    revision=getattr(model_config, "tokenizer_revision", None)
+                    or getattr(model_config, "revision", None),
+                    local_files_only=True,
+                )
+                if resolved is not None:
+                    tc_path = Path(resolved)
+            except Exception as exc:
+                logger.warning(
+                    "Could not resolve cached tokenizer_config.json for %s: %s",
+                    model_path,
+                    exc,
+                )
+        if tc_path is not None and tc_path.is_file():
             try:
                 data = json.loads(tc_path.read_text(encoding="utf-8"))
                 for k in data.get("added_tokens_decoder", {}):
                     ids.add(int(k))
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.warning(
+                    "Failed to parse added_tokens_decoder from %s: %s",
+                    tc_path,
+                    exc,
+                )
     return sorted(ids)
 
 
@@ -192,16 +219,19 @@ def load_eagle_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mod
     target_lm_head = get_target_lm_head(target_model, target_language_model)
     vocab_indices: torch.Tensor | None = None
     draft_vocab_size = speculative_config.draft_lm_head_vocab_size
-    if (
-        draft_vocab_size is not None
-        and target_lm_head is not None
-        and draft_vocab_size < getattr(target_lm_head, "org_vocab_size", 0)
-    ):
+    if draft_vocab_size is not None and target_lm_head is not None:
+        org_vocab_size = getattr(target_lm_head, "org_vocab_size", 0)
+        if draft_vocab_size >= org_vocab_size:
+            raise ValueError(
+                f"draft_lm_head_vocab_size ({draft_vocab_size}) must be "
+                f"strictly smaller than target lm_head vocab size "
+                f"({org_vocab_size})."
+            )
         special_ids = _load_special_token_ids(
             speculative_config.target_model_config or vllm_config.model_config
         )
         vocab_indices = build_draft_vocab_indices(
-            target_lm_head.org_vocab_size,
+            org_vocab_size,
             draft_vocab_size,
             special_token_ids=special_ids,
         )

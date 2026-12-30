@@ -281,8 +281,13 @@ def lm_head_padding_size(tp_size: int) -> int:
 
 def _dequantize_fp8_per_channel_lm_head(
     lm_head: ParallelLMHead,
+    vocab_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.dtype] | None:
-    """Dequantize an online FP8 per-channel lm_head on SM110 for draft copy."""
+    """Dequantize an online FP8 per-channel lm_head on SM110 for draft copy.
+
+    When `vocab_indices` is provided, slices the FP8 rows and scales before
+    dequantizing so no full-vocabulary BF16 buffer is allocated.
+    """
     from vllm.platforms import current_platform
 
     if not (
@@ -305,13 +310,27 @@ def _dequantize_fp8_per_channel_lm_head(
     scale = lm_head.weight_scale.data.reshape(-1, 1)
     if scale.shape[0] != n_part:
         return None
-    src = torch.empty(w_fp8.shape, dtype=dtype, device=w_fp8.device)
+    if vocab_indices is not None:
+        if lm_head.tp_size != 1:
+            raise ValueError(
+                "Trimmed draft lm_head requires tensor_parallel_size == 1."
+            )
+        if vocab_indices.ndim != 1 or vocab_indices.numel() % 64 != 0:
+            raise ValueError(
+                "vocab_indices must be 1D with length divisible by 64, "
+                f"got shape {tuple(vocab_indices.shape)}."
+            )
+        idx_dev = vocab_indices.to(device=w_fp8.device, dtype=torch.int64)
+        w_fp8 = w_fp8.index_select(0, idx_dev)
+        scale = scale.index_select(0, idx_dev)
+        n_rows = int(idx_dev.numel())
+    else:
+        n_rows = n_part
+    src = torch.empty((n_rows, lm_head.embedding_dim), dtype=dtype, device=w_fp8.device)
     chunk = 32768
-    for start in range(0, n_part, chunk):
-        end = min(start + chunk, n_part)
-        src[start:end] = (
-            w_fp8[start:end].float() * scale[start:end].float()
-        ).to(dtype)
+    for start in range(0, n_rows, chunk):
+        end = min(start + chunk, n_rows)
+        src[start:end] = (w_fp8[start:end].float() * scale[start:end].float()).to(dtype)
     return src, dtype
 
 
@@ -336,7 +355,10 @@ def build_draft_vocab_indices(
         {int(tid) for tid in special_token_ids if 0 <= int(tid) < org_vocab_size}
     )
     if len(specials) > draft_vocab_size:
-        specials = specials[:draft_vocab_size]
+        raise ValueError(
+            f"draft_vocab_size ({draft_vocab_size}) is smaller than the "
+            f"number of special tokens ({len(specials)})."
+        )
     # Fixed-point count of base IDs [0, base) so that range(base) | specials
     # has exact cardinality draft_vocab_size.
     base = draft_vocab_size
@@ -394,13 +416,18 @@ def _slice_nvfp4_w4a4_lm_head(
     dtype = getattr(lm_head, "params_dtype", torch.bfloat16)
     n_src = lm_head.output_size_per_partition
     k_src = lm_head.input_size_per_partition
-    if lm_head.weight.shape != (n_src, k_src // 2):
+    if (
+        lm_head.weight.ndim != 2
+        or lm_head.weight.shape[0] != n_src
+        or lm_head.weight.shape[1] < k_src // 2
+    ):
         return None
     idx_dev = vocab_indices.to(device=lm_head.weight.device, dtype=torch.int64)
     n_sub = int(idx_dev.numel())
     packed_sub = lm_head.weight.data.index_select(0, idx_dev).contiguous()
+    k_padded = lm_head.weight.shape[1] * 2
     linear_sf = convert_swizzled_to_linear(
-        lm_head.weight_scale.data, n_src, k_src, 16
+        lm_head.weight_scale.data, n_src, k_padded, 16
     )
     sf_sub = swizzle_blockscale(linear_sf.index_select(0, idx_dev).contiguous())
 
@@ -444,9 +471,13 @@ def _quantize_copy(
     sliced = _slice_nvfp4_w4a4_lm_head(lm_head, quantization, vocab_indices)
     if sliced is not None:
         return sliced
-    dequant = _dequantize_fp8_per_channel_lm_head(lm_head)
+    already_sliced = False
+    dequant = _dequantize_fp8_per_channel_lm_head(
+        lm_head, vocab_indices=vocab_indices
+    )
     if dequant is not None:
         src_weight, dtype = dequant
+        already_sliced = vocab_indices is not None
     elif (
         isinstance(
             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
@@ -459,7 +490,8 @@ def _quantize_copy(
     else:
         raise ValueError(
             "Quantizing or trimming an lm_head copy needs an unquantized "
-            "fp16/bf16 lm_head (or SM110 FP8 per-channel lm_head) without bias."
+            "fp16/bf16 lm_head (or SM110 FP8 per-channel / NVFP4 W4A4 "
+            "lm_head) without bias."
         )
     if vocab_indices is not None:
         if lm_head.tp_size != 1:
@@ -471,9 +503,10 @@ def _quantize_copy(
                 "vocab_indices must be 1D with length divisible by 64, "
                 f"got shape {tuple(vocab_indices.shape)}."
             )
-        idx_dev = vocab_indices.to(device=src_weight.device, dtype=torch.int64)
-        src_weight = src_weight.index_select(0, idx_dev).contiguous()
-        num_embeddings = int(idx_dev.numel())
+        if not already_sliced:
+            idx_dev = vocab_indices.to(device=src_weight.device, dtype=torch.int64)
+            src_weight = src_weight.index_select(0, idx_dev).contiguous()
+        num_embeddings = int(vocab_indices.numel())
         org_num_embeddings = num_embeddings
         padding_size = 64
         disable_tp = True
@@ -529,9 +562,11 @@ def quantized_lm_head_copy(
     """A ParallelLMHead holding this rank's shard of `lm_head`, quantized
     and/or trimmed to `vocab_indices`.
 
-    `lm_head` is left unchanged and no bf16 copy of its weight is made. The copy
-    is derived state: `refresh_quantized_lm_heads` re-derives it after `lm_head`
-    changes.
+    `lm_head` is left unchanged. Full-vocab quantization of an unquantized
+    head avoids copying its bf16 weight; trimmed or SM110 FP8-dequantized
+    copies materialize only the selected rows before quantizing. The copy
+    is derived state: `refresh_quantized_lm_heads` re-derives it after
+    `lm_head` changes.
     """
     head = _quantize_copy(lm_head, quantization, vocab_indices=vocab_indices)
     # Keep it out of layerwise reload, which would re-run

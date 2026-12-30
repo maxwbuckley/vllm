@@ -169,9 +169,10 @@ def _make_draft_vllm_config(
             base_args = deepcopy(_ONLINE_SHORTHANDS[speculative_config.quantization])
             # On Thor SM110, `nvfp4_per_token` only sets `moe` in the shorthand;
             # also quantize the MTP drafter's dense linears (fc_embedding,
-            # fc_hidden, self_attn, shared_expert) with weight-only NVFP4
-            # (Marlin W4A16) so every draft step saves ~90 MB of DRAM traffic
-            # without affecting target model quality.
+            # fc_hidden, self_attn, shared_expert) with CUTLASS W4A4 NVFP4
+            # (falling back to Marlin W4A16 when CUTLASS FP4 is unavailable)
+            # so every draft step saves ~90 MB of DRAM traffic without
+            # affecting target model quality.
             if (
                 speculative_config.quantization == "nvfp4_per_token"
                 and base_args.linear is None

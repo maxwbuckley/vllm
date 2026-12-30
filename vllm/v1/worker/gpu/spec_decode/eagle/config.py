@@ -54,6 +54,11 @@ class EagleSpeculatorConfig(DraftModelSpeculatorConfig):
 
 class Eagle3SpeculatorConfig(EagleSpeculatorConfig):
     base_method = "eagle3"
+    # EAGLE-3 manages its own draft-to-target vocabulary mapping in
+    # compute_logits(); exclude shared-head vocabulary trimming.
+    supported_options = EagleSpeculatorConfig.supported_options - {
+        "draft_lm_head_vocab_size",
+    }
 
     @classmethod
     def matches(cls, spec: SpeculativeConfig) -> bool:

@@ -685,12 +685,13 @@ class SpeculativeConfig:
     `draft_early_exit_threshold`."""
 
     draft_early_exit_threshold: float | None = None
-    """Optional fixed survival-probability stopping threshold in (0, 1) for
-    `draft_early_exit` without `enable_adaptive_verification` (for example, on
-    models whose target attention backend requires uniform decode batches).
-    When set, the drafter stops extending the draft sequence on the GPU as soon
-    as the next position's predicted acceptance probability falls below this
-    threshold. Ignored when `enable_adaptive_verification=True`."""
+    """Optional fixed mean per-request survival-probability stopping threshold
+    in (0, 1) for `draft_early_exit` without `enable_adaptive_verification`
+    (CUDA SM110 / Jetson AGX Thor only). When set, the drafter stops extending
+    the draft sequence on the GPU as soon as the batch-mean predicted
+    acceptance probability for the next position falls below this threshold.
+    Requires `draft_early_exit=True` and is ignored when
+    `enable_adaptive_verification=True`."""
 
     prefill_context_kv_only: bool = False
     """Set on a P/D prefill instance (Model Runner V2, DFlash-based speculators)
@@ -1657,7 +1658,21 @@ class SpeculativeConfig:
             self.enable_adaptive_verification = False
             self.num_speculative_tokens_per_batch_size = None
 
+        self._validate_draft_options(config_cls)
+        return self
+
+    def _validate_draft_options(self, config_cls: type[SpeculatorConfig]) -> None:
         if self.draft_lm_head_vocab_size is not None:
+            from vllm.platforms import current_platform
+
+            if not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability(110)
+            ):
+                raise ValueError(
+                    "draft_lm_head_vocab_size is currently supported only on "
+                    "NVIDIA Jetson AGX Thor (CUDA SM110)."
+                )
             if (
                 self.draft_lm_head_vocab_size <= 0
                 or self.draft_lm_head_vocab_size % 64 != 0
@@ -1691,13 +1706,26 @@ class SpeculativeConfig:
                     "tensor_parallel_size == 1."
                 )
 
-        if self.draft_early_exit_threshold is not None and not (
-            0.0 < self.draft_early_exit_threshold < 1.0
-        ):
-            raise ValueError(
-                "draft_early_exit_threshold must be strictly between 0 and 1, "
-                f"got {self.draft_early_exit_threshold}."
-            )
+        if self.draft_early_exit_threshold is not None:
+            from vllm.platforms import current_platform
+
+            if not (
+                current_platform.is_cuda()
+                and current_platform.is_device_capability(110)
+            ):
+                raise ValueError(
+                    "draft_early_exit_threshold is currently supported only "
+                    "on NVIDIA Jetson AGX Thor (CUDA SM110)."
+                )
+            if not self.draft_early_exit:
+                raise ValueError(
+                    "draft_early_exit_threshold requires draft_early_exit=True."
+                )
+            if not (0.0 < self.draft_early_exit_threshold < 1.0):
+                raise ValueError(
+                    "draft_early_exit_threshold must be strictly between 0 "
+                    f"and 1, got {self.draft_early_exit_threshold}."
+                )
 
         if (
             config_cls.adaptive_verification_uses_draft_logits
@@ -1737,14 +1765,19 @@ class SpeculativeConfig:
                 )
             if (
                 parallel_config is not None
+                and parallel_config.pipeline_parallel_size > 1
+            ):
+                raise ValueError(
+                    "draft_early_exit is not supported with pipeline parallelism."
+                )
+            if (
+                parallel_config is not None
                 and parallel_config.prefill_context_parallel_size > 1
             ):
                 raise ValueError(
                     "draft_early_exit is not supported with prefill context "
                     "parallelism."
                 )
-
-        return self
 
     @property
     def speculator_config(self) -> SpeculatorConfig:

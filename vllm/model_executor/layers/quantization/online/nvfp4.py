@@ -130,10 +130,13 @@ class Nvfp4WeightOnlyOnlineLinearMethod(OnlineLinearBase):
                 f"online NVFP4 linear supports activation=None or "
                 f"nvfp4_dynamic, got {activation_quant_key}"
             )
-        if activation_quant_key == kNvfp4Dynamic and not cutlass_fp4_supported():
+        if activation_quant_key == kNvfp4Dynamic and not (
+            _is_cuda_sm110() and cutlass_fp4_supported()
+        ):
             raise ValueError(
-                "online nvfp4_w4a4 requires a GPU with compiled CUTLASS FP4 "
-                "kernels (SM100/SM110/SM120)."
+                "online nvfp4_w4a4 is currently supported only on NVIDIA "
+                "Jetson AGX Thor (CUDA SM110) with compiled CUTLASS FP4 "
+                "kernels."
             )
         self.activation_quant_key = activation_quant_key
 
