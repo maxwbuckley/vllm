@@ -49,11 +49,13 @@ from .ops.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
     hc_combine_norm,
+    hc_down_silu_fp8_triton,
     hc_down_silu_sm100,
     hc_down_silu_sm100_supported,
     hc_down_silu_triton,
     hc_gate_mix,
     hc_silu,
+    hc_up_gate_mix_fp8_triton,
     hc_up_gate_mix_small_m_supported,
     hc_up_gate_mix_tcgen05,
     hc_up_gate_mix_tcgen05_supported,
@@ -285,18 +287,123 @@ class GatedResidual(nn.Module):
                 torch.accelerator.current_device_index(),
             )
 
+    @staticmethod
+    def _extract_fp8_per_channel(
+        linear: nn.Module,
+        expected_k: int,
+        min_n: int,
+        *,
+        exact_n: bool = False,
+        expected_device: torch.device | None = None,
+        require_dynamic_token_act: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """Return zero-copy `(w_fp8 [N, K], w_scale [N])` if `linear` uses
+        `Fp8PtpcOnlineLinearMethod` with transposed `(K, N)` FP8 weights whose
+        `.t()` is contiguous `(N, K)` and contiguous FP32 per-channel scales."""
+        from vllm.model_executor.layers.quantization.online.fp8 import (
+            Fp8PtpcOnlineLinearMethod,
+        )
+        from vllm.model_executor.layers.quantization.utils.quant_utils import (
+            kFp8DynamicTokenSym,
+            kFp8StaticChannelSym,
+        )
+
+        qmethod = getattr(linear, "quant_method", None)
+        if not isinstance(qmethod, Fp8PtpcOnlineLinearMethod):
+            return None
+        if qmethod.weight_quant_key != kFp8StaticChannelSym:
+            return None
+        allowed_act_keys = (
+            (kFp8DynamicTokenSym,)
+            if require_dynamic_token_act
+            else (None, kFp8DynamicTokenSym)
+        )
+        if qmethod.activation_quant_key not in allowed_act_keys:
+            return None
+        if getattr(linear, "bias", None) is not None:
+            return None
+        w = getattr(linear, "weight", None)
+        w_scale = getattr(linear, "weight_scale", None)
+        if (
+            not isinstance(w, torch.Tensor)
+            or not isinstance(w_scale, torch.Tensor)
+            or w.dtype != torch.float8_e4m3fn
+            or w_scale.dtype != torch.float32
+            or w.ndim != 2
+            or w.shape[0] != expected_k
+            or (w.shape[1] != min_n if exact_n else w.shape[1] < min_n)
+            or w_scale.device != w.device
+            or (expected_device is not None and w.device != expected_device)
+        ):
+            return None
+        w_nk = w.t()
+        if not w_nk.is_contiguous():
+            return None
+        n = w_nk.shape[0]
+        if w_scale.shape not in ((n,), (n, 1)) or not w_scale.is_contiguous():
+            return None
+        return w_nk, w_scale.view(-1)
+
     def _down_and_inject(
         self, xn: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """Down projection + SiLU; also returns injection logits if combined."""
+        num_tokens = xn.shape[0]
         if not self.use_combine:
+            if (
+                self._is_sm110
+                and not envs.VLLM_BATCH_INVARIANT
+                and isinstance(self.input_mix_weight_down, ReplicatedLinear)
+                and num_tokens <= 32
+                and xn.stride(1) == 1
+                and xn.shape[1] % 128 == 0
+                and xn.dtype in (torch.bfloat16, torch.float16)
+            ):
+                fp8_ws = self._extract_fp8_per_channel(
+                    self.input_mix_weight_down,
+                    xn.shape[1],
+                    self.hc_lowrank,
+                    expected_device=xn.device,
+                )
+                if fp8_ws is not None:
+                    return hc_down_silu_fp8_triton(
+                        xn,
+                        fp8_ws[0],
+                        fp8_ws[1],
+                        self.hc_lowrank,
+                        self.hc_count,
+                        has_injection=False,
+                    )
             return hc_silu(self.input_mix_weight_down(xn), self.hc_count), None
 
-        num_tokens = xn.shape[0]
         # LoRA wraps the module after __init__; its delta must not be skipped.
         is_plain_linear = isinstance(
             self.input_mix_weight_down_block_inject, MergedColumnParallelLinear
         )
+        if (
+            self._is_sm110
+            and is_plain_linear
+            and not envs.VLLM_BATCH_INVARIANT
+            and num_tokens <= 32
+            and xn.stride(1) == 1
+            and xn.shape[1] % 128 == 0
+            and xn.dtype in (torch.bfloat16, torch.float16)
+        ):
+            fp8_ws = self._extract_fp8_per_channel(
+                self.input_mix_weight_down_block_inject,
+                xn.shape[1],
+                self.hc_lowrank + self.hc_count,
+                expected_device=xn.device,
+            )
+            if fp8_ws is not None:
+                return hc_down_silu_fp8_triton(
+                    xn,
+                    fp8_ws[0],
+                    fp8_ws[1],
+                    self.hc_lowrank,
+                    self.hc_count,
+                    has_injection=True,
+                )
         use_sm100 = self._use_hc_down_silu_sm100 and is_plain_linear
         if use_sm100 and num_tokens >= self._tcgen05_down_min_m:
             return hc_down_silu_sm100(
@@ -344,6 +451,31 @@ class GatedResidual(nn.Module):
         sm90 = current_platform.is_device_capability(90)
         sm120 = current_platform.is_device_capability_family(120)
         sm80 = current_platform.is_device_capability_family(80)
+
+        if (
+            not lora
+            and sm110
+            and not envs.VLLM_BATCH_INVARIANT
+            and self.hc_count == 4
+            and self.hc_lowrank % 64 == 0
+            and xn.shape[1] % 128 == 0
+            and lowrank.stride(1) == 1
+            and xn.stride(1) == 1
+            and lowrank.dtype == xn.dtype
+            and xn.dtype in (torch.bfloat16, torch.float16)
+        ):
+            fp8_ws = self._extract_fp8_per_channel(
+                self.input_mix_weight_up,
+                self.hc_lowrank,
+                xn.shape[1],
+                exact_n=True,
+                expected_device=xn.device,
+                require_dynamic_token_act=(num_tokens > 32),
+            )
+            if fp8_ws is not None:
+                return hc_up_gate_mix_fp8_triton(
+                    lowrank, xn, fp8_ws[0], fp8_ws[1], self.hc_count
+                )
 
         if not lora and (sm100 or sm110) and self._use_hc_up_gate_mix_tcgen05:
             if 1 <= num_tokens <= 32:
