@@ -7,6 +7,7 @@ n-gram embedding table can be kept in pinned host memory and looked up through
 Unified Virtual Addressing on any CUDA-alike platform.
 """
 
+import contextlib
 import mmap
 import threading
 import weakref
@@ -737,10 +738,8 @@ def _registered_host_table(
             and current_platform.is_device_capability(110)
             and hasattr(mmap, "MADV_HUGEPAGE")
         ):
-            try:
+            with contextlib.suppress(OSError):
                 mapping.madvise(mmap.MADV_HUGEPAGE)
-            except OSError:
-                pass
     except (AssertionError, AttributeError, OSError) as exc:
         logger.warning_once("PLE table mapping failed (%s); using pin_memory.", exc)
         return None

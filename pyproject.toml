@@ -318,6 +318,10 @@ WHT = "WHT"
 # Huawei Compute Architecture for Neural Networks
 CANN = "CANN"
 
+[tool.codespell]
+skip = ".git,*.lock,*.json,*.jsonl,*.svg,*.min.js,*.csv,*.tsv,*.txt,*.bin,*.pt,*.safetensors,third_party,*third_party*,*tests/models/fixtures*,*tests/prompts*,*tests/tokenizers_*,*tests/lora/data*,*examples/pooling/token_embed*,*vllm/entrypoints/serve/instrumentator/static*,*docs/assets/contributing/vllm_bench_serve_timeline.html,*docs/governance/process.md,*docs/community/reviewers.md,*csrc/cpu/sve/cpu_erf_data.hpp,*rust/src/tokenizer/src/incremental.rs,*rust/src/chat/src/renderer/deepseek_v32/fixtures*,pyproject.toml"
+ignore-words-list = "agrs,aks,ans,ather,atmost,bu,cann,convertor,coo,dout,fals,fo,fonction,haa,hel,hsa,implementor,indx,keep-alives,kinf,medias,mone,nd,notin,ond,ot,pre-select,re-declare,re-declaring,re-use,re-used,re-uses,readded,renderd,retuned,ser,shs,statics,subtile,te,thi,thirdparty,thw,tru,ure,valu,vas"
+
 [tool.uv]
 no-build-isolation-package = ["torch"]
 # vLLM depends on oss-harmony, a fork that ships the same `openai_harmony`

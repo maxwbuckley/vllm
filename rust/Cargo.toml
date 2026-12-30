@@ -19,6 +19,7 @@ members = [
     "src/tokenizer",
     "src/tracing",
 ]
+exclude = ["fuzz"]
 resolver = "3"
 
 [workspace.package]

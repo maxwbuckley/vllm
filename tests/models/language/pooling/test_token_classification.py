@@ -250,7 +250,7 @@ def test_bert_for_masked_lm(
         vllm_outputs = vllm_model.token_classify(example_prompts)
 
     # Run hf_runner reference with "highest" fp32 precision to match
-    # default behvior of vLLM. This is needed on ROCm since the
+    # default behavior of vLLM. This is needed on ROCm since the
     # pooling tests set matmul precision to "high" in conftest.py
     prev_matmul_precision = torch.get_float32_matmul_precision()
     torch.set_float32_matmul_precision("highest")
