@@ -354,7 +354,7 @@ class GatedResidual(nn.Module):
                 self._is_sm110
                 and not envs.VLLM_BATCH_INVARIANT
                 and isinstance(self.input_mix_weight_down, ReplicatedLinear)
-                and 0 <= num_tokens <= 32
+                and num_tokens <= 32
                 and xn.stride(1) == 1
                 and xn.shape[1] % 128 == 0
                 and xn.dtype in (torch.bfloat16, torch.float16)
@@ -384,7 +384,7 @@ class GatedResidual(nn.Module):
             self._is_sm110
             and is_plain_linear
             and not envs.VLLM_BATCH_INVARIANT
-            and 0 <= num_tokens <= 32
+            and num_tokens <= 32
             and xn.stride(1) == 1
             and xn.shape[1] % 128 == 0
             and xn.dtype in (torch.bfloat16, torch.float16)
@@ -456,7 +456,6 @@ class GatedResidual(nn.Module):
             not lora
             and sm110
             and not envs.VLLM_BATCH_INVARIANT
-            and num_tokens >= 0
             and self.hc_count == 4
             and self.hc_lowrank % 64 == 0
             and xn.shape[1] % 128 == 0

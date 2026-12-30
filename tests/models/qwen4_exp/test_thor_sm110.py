@@ -1439,6 +1439,7 @@ def test_fly_entropy_triton_sm110_isolation(monkeypatch):
             return self._inner_stride if dim in (-1, 1) else self.shape[1]
 
     fake_cuda = _FakeCudaTensor()
+    monkeypatch.setattr(fly_mod, "HAS_TRITON", True)
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
 
     # Off-Thor CUDA GPUs and ROCm gfx110x must NEVER select the SM110 fast path.
@@ -1482,8 +1483,13 @@ def test_fly_entropy_triton_sm110_isolation(monkeypatch):
         fake_cuda, 9, from_logits=True
     )
 
-    # Batch-invariant mode must disable the SM110 fast path.
+    # Batch-invariant mode and missing Triton must disable the SM110 fast path.
     monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", True)
+    assert not fly_mod._should_use_fly_entropy_sm110_triton(
+        fake_cuda, 3, from_logits=True
+    )
+    monkeypatch.setattr(envs, "VLLM_BATCH_INVARIANT", False)
+    monkeypatch.setattr(fly_mod, "HAS_TRITON", False)
     assert not fly_mod._should_use_fly_entropy_sm110_triton(
         fake_cuda, 3, from_logits=True
     )
@@ -2000,24 +2006,28 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
     )
     assert u0.shape == (0, H)
 
-    for M in (33, 64, 128, 257):
-        xn = torch.randn(M, HC * H, device="cuda", dtype=torch.bfloat16) * 0.5
-        lr_pad = torch.randn(M, R + 16, device="cuda", dtype=torch.bfloat16) * 0.5
-        lr = lr_pad[:, :R]  # non-contiguous outer stride
-        u = hc_up_gate_mix_fp8_triton(lr, xn, wu_fp8, wu_sc, HC)
-        ref_gate = torch.sigmoid(lr.float() @ (wu_fp8.float() * wu_sc[:, None]).t())
-        ref_u = (
-            (ref_gate.view(M, HC, H) * xn.float().view(M, HC, H))
-            .mean(dim=1)
-            .to(torch.bfloat16)
-        )
-        assert not torch.isnan(u).any()
-        assert (
-            F.cosine_similarity(
-                u.float().flatten(), ref_u.float().flatten(), dim=0
-            ).item()
-            > 0.9995
-        )
+    for act_dtype, m_list in (
+        (torch.bfloat16, (33, 64, 128, 257)),
+        (torch.float16, (40,)),
+    ):
+        for M in m_list:
+            xn = torch.randn(M, HC * H, device="cuda", dtype=act_dtype) * 0.5
+            lr_pad = torch.randn(M, R + 16, device="cuda", dtype=act_dtype) * 0.5
+            lr = lr_pad[:, :R]  # non-contiguous outer stride
+            u = hc_up_gate_mix_fp8_triton(lr, xn, wu_fp8, wu_sc, HC)
+            ref_gate = torch.sigmoid(lr.float() @ (wu_fp8.float() * wu_sc[:, None]).t())
+            ref_u = (
+                (ref_gate.view(M, HC, H) * xn.float().view(M, HC, H))
+                .mean(dim=1)
+                .to(act_dtype)
+            )
+            assert not torch.isnan(u).any()
+            assert (
+                F.cosine_similarity(
+                    u.float().flatten(), ref_u.float().flatten(), dim=0
+                ).item()
+                > 0.9995
+            )
 
     # W8A8 zero/inf/NaN edge rows stay finite or isolated to their own rows
     xn_edge = torch.randn(40, HC * H, device="cuda", dtype=torch.bfloat16) * 0.5
@@ -2170,6 +2180,6 @@ def test_fuzz_fused_fp8_hc_sm110(monkeypatch):
                         assert (inj_g - inj_eager).abs().max().item() < 1e-2
 
     # M=0 (2) + M=6 (2) + CUDA graph capture M=6 (2: eager+capture) = 6 down calls
-    assert calls["down"] >= 4
+    assert calls["down"] == 6
     # M=0 (2) + M=6,64 (4) + CUDA graph M=6,64 (4) = 10 up calls
-    assert calls["up"] >= 8
+    assert calls["up"] == 10
